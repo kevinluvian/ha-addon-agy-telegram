@@ -287,13 +287,15 @@ class BridgeBot:
             "--output-format",
             "stream-json",
         ]
-        mode = os.environ.get("AGY_MODE", "auto").strip()
-        if mode:
+        mode = os.environ.get("AGY_MODE", "auto").strip().lower()
+        if mode in ("turbo", "always-proceed"):
+            cmd.append("--dangerously-skip-permissions")
+        elif mode and mode != "default":
             cmd.extend(["--mode", mode])
         model = os.environ.get("AGY_MODEL", "").strip()
         if model:
             cmd.extend(["--model", model])
-        effort = os.environ.get("AGY_EFFORT", "").strip()
+        effort = os.environ.get("AGY_EFFORT", "").strip().lower()
         if effort:
             cmd.extend(["--effort", effort])
         extra = os.environ.get("AGY_EXTRA_ARGS", "").strip()
