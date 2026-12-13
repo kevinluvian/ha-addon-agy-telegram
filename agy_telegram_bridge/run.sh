@@ -8,9 +8,20 @@ export HOME="/data/home"
 export PATH="/usr/local/bin:/root/.local/bin:${PATH}"
 export AGY_BIN="/usr/local/bin/agy"
 export AGY_WORKDIR="/data/home/workspace"
+export MEMORY_DIR="${AGY_WORKDIR}/memory"
+export MEMORY_PROTOCOL_TEMPLATE="/app/memory_protocol.md"
+export STATE_FILE="${HOME}/state.json"
 export AGY_CLI_DISABLE_AUTO_UPDATE=true
 
-mkdir -p "${HOME}/.gemini/skills" "${AGY_WORKDIR}"
+mkdir -p \
+  "${HOME}/.gemini/skills" \
+  "${HOME}/.gemini/antigravity-cli" \
+  "${AGY_WORKDIR}/.agents/rules" \
+  "${MEMORY_DIR}/topics" \
+  "${MEMORY_DIR}/inbox" \
+  "${MEMORY_DIR}/archive" \
+  "${MEMORY_DIR}/.agents/rules" \
+  "${MEMORY_DIR}/.agents/skills"
 
 # Add a friendly hint for the Ingress Web UI terminal
 if [ ! -f "${HOME}/.bashrc" ]; then
@@ -22,22 +33,37 @@ cd /data/home/workspace 2>/dev/null || true
 echo ""
 echo "=== Antigravity Telegram Bridge (HAOS Add-on) ==="
 echo "  1. Run: agy          (sign in once, or run /permissions, /model, then /exit)"
-echo "  2. Credentials & skills persist in /data/home/.gemini/"
+echo "  2. Credentials, persona & memory persist in /data/home/"
 echo ""
 EOF
 fi
 
-# Read add-on options
+# Seed lean Antigravity CLI settings on first run (never overwrite existing user settings)
+CLI_SETTINGS_FILE="${HOME}/.gemini/antigravity-cli/settings.json"
+if [ ! -f "${CLI_SETTINGS_FILE}" ]; then
+  cat > "${CLI_SETTINGS_FILE}" <<'EOF'
+{
+  "showTips": false,
+  "showFeedbackSurvey": false,
+  "notifications": false,
+  "verbosity": "low"
+}
+EOF
+  echo "[run.sh] Seeded lean Antigravity CLI settings at ${CLI_SETTINGS_FILE}"
+fi
+
+# Read add-on options safely (preserving false, 0, and explicit empty strings)
 read_opt() {
   local key="$1"
   local default="${2:-}"
   if [ -f "${OPTIONS_FILE}" ]; then
-    jq -r --arg k "$key" --arg d "$default" 'if .[$k] == null then $d else .[$k] end' "${OPTIONS_FILE}"
+    jq -r --arg k "$key" --arg d "$default" 'if has($k) and .[$k] != null then .[$k] else $d end' "${OPTIONS_FILE}"
   else
     printf '%s' "$default"
   fi
 }
 
+# Core options
 export TELEGRAM_BOT_TOKEN="$(read_opt telegram_bot_token "")"
 export ALLOWED_USER_IDS="$(read_opt allowed_user_ids "")"
 export AGY_MODE="$(read_opt agy_mode "auto")"
@@ -46,15 +72,141 @@ export AGY_EFFORT="$(read_opt agy_effort "")"
 export LOG_LEVEL="$(read_opt log_level "INFO")"
 ENABLE_HA_SKILL="$(read_opt enable_ha_skill "true")"
 
-# Seed local Home Assistant skill (uses HA Supervisor API + auto-injected $SUPERVISOR_TOKEN)
+# Persona options
+export PERSONA_STYLE="$(read_opt persona_style "butler")"
+export OWNER_NAME="$(read_opt owner_name "")"
+
+# Telegram Bot API 10.5 AI Agents & Group Chat options
+export STREAMING_MODE="$(read_opt streaming_mode "auto")"
+export RICH_MESSAGES="$(read_opt rich_messages "auto")"
+export SHOW_TOOL_ACTIVITY="$(read_opt show_tool_activity "true")"
+export GROUP_MODE="$(read_opt group_mode "mention")"
+export ALLOWED_GROUP_IDS="$(read_opt allowed_group_ids "")"
+export GROUP_PROCESSING_REACTION="$(read_opt group_processing_reaction "👀")"
+export GROUP_DONE_REACTION="$(read_opt group_done_reaction "")"
+export ENABLE_PRIVATE_TOPICS="$(read_opt enable_private_topics "true")"
+export ENABLE_GUEST_MODE="$(read_opt enable_guest_mode "false")"
+export ENABLE_INLINE_MODE="$(read_opt enable_inline_mode "false")"
+export ENABLE_BUSINESS_MODE="$(read_opt enable_business_mode "false")"
+export ALLOW_BOT_TO_BOT="$(read_opt allow_bot_to_bot "false")"
+export ALLOWED_BOT_IDS="$(read_opt allowed_bot_ids "")"
+export AUTO_CONFIGURE_BOT_SETTINGS="$(read_opt auto_configure_bot_settings "true")"
+
+# Latency & Persistent Memory Sync options
+export PREWARM_SESSIONS="$(read_opt prewarm_sessions "1")"
+export MAX_LIVE_SESSIONS="$(read_opt max_live_sessions "4")"
+export SESSION_IDLE_TIMEOUT_MIN="$(read_opt session_idle_timeout_min "60")"
+export MEMORY_SYNC_REPO="$(read_opt memory_sync_repo "")"
+export MEMORY_SYNC_TOKEN="$(read_opt memory_sync_token "")"
+export MEMORY_SYNC_BRANCH="$(read_opt memory_sync_branch "main")"
+export MEMORY_SYNC_INTERVAL_SEC="$(read_opt memory_sync_interval_sec "300")"
+export MEMORY_DREAM_HOUR="$(read_opt memory_dream_hour "4")"
+export MEMORY_DREAM_MODEL="$(read_opt memory_dream_model "gemini-4-hydrogen-medium")"
+
+# Refresh managed local Home Assistant skill (uses HA Supervisor API + auto-injected $SUPERVISOR_TOKEN)
 if [ "${ENABLE_HA_SKILL}" = "true" ]; then
   SKILL_DIR="${HOME}/.gemini/skills/home-assistant"
   mkdir -p "${SKILL_DIR}"
-  if [ ! -f "${SKILL_DIR}/SKILL.md" ]; then
-    cp /app/home_assistant_skill.md "${SKILL_DIR}/SKILL.md"
-    echo "[run.sh] Installed local Home Assistant skill to ${SKILL_DIR}/SKILL.md"
-  fi
+  cp /app/home_assistant_skill.md "${SKILL_DIR}/SKILL.md"
+  echo "[run.sh] Synced local Home Assistant skill to ${SKILL_DIR}/SKILL.md"
 fi
+
+# Seed baseline memory files if absent so AGENTS.md includes never dangle before bot.py starts
+if [ ! -f "${MEMORY_DIR}/PROTOCOL.md" ] && [ -f "${MEMORY_PROTOCOL_TEMPLATE}" ]; then
+  cp "${MEMORY_PROTOCOL_TEMPLATE}" "${MEMORY_DIR}/PROTOCOL.md"
+fi
+if [ ! -f "${MEMORY_DIR}/CORE.md" ]; then
+  cat > "${MEMORY_DIR}/CORE.md" <<'EOF'
+# Core Memory
+EOF
+fi
+
+# Write managed workspace AGENTS.md (1-level includes for byte-stable prompt caching)
+cat > "${AGY_WORKDIR}/AGENTS.md" <<'EOF'
+# Workspace Instructions
+
+@[Memory Protocol](memory/PROTOCOL.md)
+
+@[Core Memory](memory/CORE.md)
+EOF
+
+# Render active persona rule & ensure memory discovery manifests via Python (safe escaping)
+python3 - <<'PY'
+import json
+import os
+from pathlib import Path
+
+workdir = Path(os.environ["AGY_WORKDIR"])
+style = os.environ.get("PERSONA_STYLE", "butler").strip().lower() or "butler"
+owner_name = os.environ.get("OWNER_NAME", "").strip()
+
+if owner_name:
+    owner_label = owner_name
+    primary_address = f"Master {owner_name}"
+    alt_address_clause = " (or Sir)"
+else:
+    owner_label = "the user"
+    primary_address = "Sir"
+    alt_address_clause = ""
+
+def render_template(path: Path) -> str:
+    text = path.read_text(encoding="utf-8")
+    return (
+        text.replace("{{OWNER_LABEL}}", owner_label)
+        .replace("{{PRIMARY_ADDRESS}}", primary_address)
+        .replace("{{ALT_ADDRESS_CLAUSE}}", alt_address_clause)
+    )
+
+butler_tpl = Path("/app/personas/butler.md")
+neutral_tpl = Path("/app/personas/neutral.md")
+rule_target = workdir / ".agents" / "rules" / "01-persona.md"
+rule_target.parent.mkdir(parents=True, exist_ok=True)
+
+if style == "neutral":
+    rendered = render_template(neutral_tpl)
+elif style == "custom":
+    custom_path = workdir / "PERSONA.md"
+    if not custom_path.exists():
+        custom_path.write_text(render_template(butler_tpl), encoding="utf-8")
+        print(f"[run.sh] Seeded editable custom persona at {custom_path}")
+    custom_text = custom_path.read_text(encoding="utf-8")
+    if not custom_text.lstrip().startswith("---"):
+        custom_text = (
+            "---\n"
+            "trigger: always_on\n"
+            "description: Custom user persona.\n"
+            "---\n"
+            + custom_text
+        )
+    rendered = custom_text
+else:
+    if style != "butler":
+        print(f"[run.sh] Unknown persona_style={style!r}; falling back to 'butler'")
+        style = "butler"
+    rendered = render_template(butler_tpl)
+
+rule_target.write_text(rendered, encoding="utf-8")
+print(f"[run.sh] Configured persona rule ({style}) at {rule_target}")
+
+def ensure_manifest(manifest_path: Path, entry_path: str) -> None:
+    entries = []
+    if manifest_path.exists():
+        try:
+            data = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("entries"), list):
+                entries = data["entries"]
+        except Exception:
+            entries = []
+    if not any(isinstance(e, dict) and e.get("path") == entry_path for e in entries):
+        entries.append({"path": entry_path})
+    manifest_path.write_text(
+        json.dumps({"entries": entries}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+ensure_manifest(workdir / ".agents" / "rules.json", "memory/.agents/rules")
+ensure_manifest(workdir / ".agents" / "skills.json", "memory/.agents/skills")
+PY
 
 # Start ttyd on port 8099 for Home Assistant Ingress ("Open Web UI")
 # -W enables writable terminal (required for ttyd >= 1.7.4)
@@ -82,5 +234,5 @@ if [ -z "${TELEGRAM_BOT_TOKEN}" ] || [ -z "${ALLOWED_USER_IDS}" ]; then
   exit 0
 fi
 
-echo "[run.sh] Starting Antigravity Telegram Bridge (workdir=${AGY_WORKDIR}, mode=${AGY_MODE})..."
+echo "[run.sh] Starting Antigravity Telegram Bridge (workdir=${AGY_WORKDIR}, mode=${AGY_MODE}, persona=${PERSONA_STYLE}, streaming=${STREAMING_MODE})..."
 exec python3 /app/bot.py

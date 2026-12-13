@@ -1,38 +1,69 @@
 #!/usr/bin/env python3
 """
-Telegram <-> Google Antigravity CLI (agy) Bridge.
+Telegram <-> Google Antigravity CLI (agy) Bridge (v2.0.0).
 
-Zero third-party dependencies (Python 3.10+ stdlib only).
-Uses `agy --input-format stream-json --output-format stream-json` to keep a
-persistent multi-turn Antigravity session per authorized Telegram chat.
-
-Environment variables:
-  TELEGRAM_BOT_TOKEN   Required. Bot token from @BotFather.
-  ALLOWED_USER_IDS     Required. Comma-separated Telegram numeric user IDs.
-  AGY_BIN              Optional. Path to `agy` binary (default: "agy").
-  AGY_WORKDIR          Optional. Working directory for agy (default: current dir).
-  AGY_MODEL            Optional. Pin a model (passed as --model <model>).
-  AGY_EFFORT           Optional. Pin effort level (passed as --effort <level>).
-  AGY_MODE             Optional. Permission/execution mode (default: "auto").
-  AGY_EXTRA_ARGS       Optional. Extra CLI args (shlex-split).
-  SHOW_TOOL_ACTIVITY   Optional. "1" to show tool names in status updates (default: "1").
+Zero third-party dependencies (Python 3.11+ stdlib only).
+Integrates:
+- Telegram Bot API 10.5 AI Agents (streaming rich/text drafts, native Stop button
+  with tdlib#891 workaround, Rich Messages + safe HTML fallback, private/forum
+  topics, configurable group processing emoji reactions, ephemeral group commands,
+  rich media/album inputs, interactive inline keyboards, opt-in Guest/Inline/
+  Business/Bot-to-Bot modes)
+- Low-latency persistent pre-warmed `agy` sessions with SessionStateStore resume,
+  LRU + idle eviction, critical-path stdin-first dispatch, and per-turn telemetry
+- Persistent cross-conversation memory & conflict-safe GitHub sync (MemoryManager)
 """
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import html as html_lib
 import json
 import logging
 import os
+import re
+import secrets
 import shlex
 import signal
 import sys
-import urllib.error
-import urllib.parse
-import urllib.request
+import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Awaitable, Callable
+
+try:
+    from .memory_sync import MemoryManager, SessionStateStore
+    from .tg_api import TelegramAPI, TelegramAPIError
+    from .tg_format import (
+        RECOMMENDED_PROCESSING_EMOJIS,
+        TELEGRAM_RICH_MAX_LEN,
+        TELEGRAM_TEXT_MAX_LEN,
+        flatten_rich_message,
+        markdown_to_telegram_html,
+        needs_rich_message,
+        normalize_reaction_emoji,
+        sanitize_file_links,
+        sanitize_rich_markdown,
+        split_markdown_chunks,
+    )
+except ImportError:
+    from memory_sync import MemoryManager, SessionStateStore  # type: ignore[no-redef]
+    from tg_api import TelegramAPI, TelegramAPIError  # type: ignore[no-redef]
+    from tg_format import (  # type: ignore[no-redef]
+        RECOMMENDED_PROCESSING_EMOJIS,
+        TELEGRAM_RICH_MAX_LEN,
+        TELEGRAM_TEXT_MAX_LEN,
+        flatten_rich_message,
+        markdown_to_telegram_html,
+        needs_rich_message,
+        normalize_reaction_emoji,
+        sanitize_file_links,
+        sanitize_rich_markdown,
+        split_markdown_chunks,
+    )
 
 logging.basicConfig(
     level=os.environ.get("LOG_LEVEL", "INFO").upper(),
@@ -40,95 +71,270 @@ logging.basicConfig(
 )
 log = logging.getLogger("agy-telegram-bridge")
 
-TELEGRAM_MAX_LEN = 4000
+MODEL_PRESETS: dict[str, str] = {
+    "fast": "gemini-4-hydrogen-low",
+    "balanced": "gemini-4-neon-low",
+    "smart": "gemini-4-neon-medium",
+    "deep": "gemini-4-neon-high",
+    "max": "gemini-4-neon-xhigh",
+    "orchestrator": "gemini-pro-orchestrator-neon",
+}
+
+EFFORT_LEVELS: tuple[str, ...] = ("low", "medium", "high", "xhigh", "default")
+_MODEL_EFFORT_SUFFIXES: tuple[str, ...] = ("-low", "-medium", "-high", "-xhigh", "-max")
+
+ALLOWED_UPDATES: list[str] = [
+    "message",
+    "edited_message",
+    "callback_query",
+    "inline_query",
+    "guest_message",
+    "stopped_message_generation",
+    "business_connection",
+    "business_message",
+    "edited_business_message",
+]
+
+MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024  # 20 MiB Telegram Cloud Bot API limit
+INBOX_MAX_AGE_SEC = 24 * 3600
+INBOX_MAX_TOTAL_BYTES = 100 * 1024 * 1024
+
+KNOWN_COMMANDS: frozenset[str] = frozenset(
+    {
+        "start",
+        "help",
+        "new",
+        "stop",
+        "status",
+        "topic",
+        "model",
+        "effort",
+        "memory",
+        "remember",
+        "forget",
+        "fast",
+        "deep",
+        "compact",
+    }
+)
 
 
-def parse_allowed_ids(raw: str) -> set[int]:
-    ids: set[int] = set()
+def parse_bool(raw: str | None, default: bool = False) -> bool:
+    if raw is None:
+        return default
+    val = str(raw).strip().lower()
+    if val in ("1", "true", "yes", "on"):
+        return True
+    if val in ("0", "false", "no", "off"):
+        return False
+    return default
+
+
+def parse_int(raw: str | None, default: int) -> int:
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        return int(str(raw).strip())
+    except ValueError:
+        return default
+
+
+def parse_id_list(raw: str | None) -> list[int]:
+    ids: list[int] = []
+    if not raw:
+        return ids
     for part in raw.split(","):
         part = part.strip()
         if not part:
             continue
-        ids.add(int(part))
+        ids.append(int(part))
     return ids
 
 
-def split_message(text: str, limit: int = TELEGRAM_MAX_LEN) -> list[str]:
-    text = text.strip()
-    if not text:
-        return ["(empty response)"]
-    chunks: list[str] = []
-    while len(text) > limit:
-        cut = text.rfind("\n", 0, limit)
-        if cut < limit // 2:
-            cut = text.rfind(" ", 0, limit)
-        if cut < limit // 2:
-            cut = limit
-        chunks.append(text[:cut].rstrip())
-        text = text[cut:].lstrip()
-    if text:
-        chunks.append(text)
-    return chunks
+def parse_allowed_ids(raw: str) -> set[int]:
+    return set(parse_id_list(raw))
 
 
-class TelegramAPI:
-    def __init__(self, token: str) -> None:
-        self.base_url = f"https://api.telegram.org/bot{token}"
+def normalize_model_and_effort(model: str | None, effort: str | None) -> tuple[str, str]:
+    """
+    Resolve model presets and normalize `--effort` so we NEVER double-specify
+    effort on a slug already ending with `-low`/`-medium`/`-high`/`-xhigh`/`-max`,
+    and NEVER pass `--effort` with `*orchestrator*` models.
+    """
+    m = (model or "").strip()
+    if m.lower() in MODEL_PRESETS:
+        m = MODEL_PRESETS[m.lower()]
+    elif m.lower() in ("default", "none", "clear", "auto"):
+        m = ""
 
-    def _call_sync(self, method: str, payload: dict[str, Any], timeout: int = 40) -> dict[str, Any]:
-        url = f"{self.base_url}/{method}"
-        data = json.dumps(payload).encode("utf-8")
-        req = urllib.request.Request(
-            url,
-            data=data,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            body = json.loads(resp.read().decode("utf-8"))
-        if not body.get("ok"):
-            raise RuntimeError(f"Telegram API error on {method}: {body}")
-        return body
+    e = (effort or "").strip().lower()
+    if e in ("default", "none", "clear"):
+        e = ""
 
-    async def call(self, method: str, payload: dict[str, Any], timeout: int = 40) -> dict[str, Any]:
-        return await asyncio.to_thread(self._call_sync, method, payload, timeout)
+    m_low = m.lower()
+    if m_low and ("orchestrator" in m_low or m_low.endswith(_MODEL_EFFORT_SUFFIXES)):
+        e = ""
 
-    async def get_updates(self, offset: int | None, timeout: int = 30) -> list[dict[str, Any]]:
-        payload: dict[str, Any] = {"timeout": timeout, "allowed_updates": ["message"]}
-        if offset is not None:
-            payload["offset"] = offset
-        res = await self.call("getUpdates", payload, timeout=timeout + 15)
-        return res.get("result", [])
+    return m, e
 
-    async def send_chat_action(self, chat_id: int, action: str = "typing") -> None:
-        try:
-            await self.call("sendChatAction", {"chat_id": chat_id, "action": action}, timeout=10)
-        except Exception as exc:
-            log.debug("sendChatAction failed: %s", exc)
 
-    async def send_text(self, chat_id: int, text: str, reply_to_message_id: int | None = None) -> None:
-        chunks = split_message(text)
-        for i, chunk in enumerate(chunks):
-            payload: dict[str, Any] = {
-                "chat_id": chat_id,
-                "text": chunk,
-                "disable_web_page_preview": True,
-            }
-            if i == 0 and reply_to_message_id is not None:
-                payload["reply_to_message_id"] = reply_to_message_id
-            await self.call("sendMessage", payload, timeout=20)
+def build_agy_cmd(
+    agy_bin: str,
+    mode: str = "auto",
+    model: str = "",
+    effort: str = "",
+    *,
+    extra_args: str = "",
+    conversation_id: str | None = None,
+    one_shot_prompt: str | None = None,
+    output_format: str = "stream-json",
+) -> list[str]:
+    """Construct an `agy` CLI invocation for persistent stream-json or one-shot `-p`."""
+    if one_shot_prompt is not None:
+        cmd = [agy_bin, "-p", one_shot_prompt, "--output-format", output_format]
+    else:
+        cmd = [
+            agy_bin,
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            output_format,
+        ]
+
+    m = (mode or "auto").strip().lower()
+    if m in ("turbo", "always-proceed"):
+        cmd.append("--dangerously-skip-permissions")
+    elif m and m != "default":
+        cmd.extend(["--mode", m])
+
+    norm_model, norm_effort = normalize_model_and_effort(model, effort)
+    if norm_model:
+        cmd.extend(["--model", norm_model])
+    if norm_effort:
+        cmd.extend(["--effort", norm_effort])
+
+    if conversation_id:
+        cmd.extend(["--conversation", conversation_id])
+
+    extra = (extra_args or "").strip()
+    if extra:
+        cmd.extend(shlex.split(extra))
+    return cmd
+
+
+def friendly_tool_label(
+    tool_name: str,
+    tool_info: dict[str, Any] | None = None,
+) -> tuple[str, str]:
+    """
+    Map an `agy` tool call into a safe, concise `(category, label)` without leaking
+    raw arguments, tokens, or secrets.
+    """
+    name = (tool_name or "tool").strip()
+    low = name.lower()
+    params = (tool_info or {}).get("parameters") or {}
+
+    if low in ("run_command", "bash", "shell", "terminal"):
+        cmd_str = str(
+            params.get("CommandLine")
+            or params.get("command")
+            or params.get("cmd")
+            or ""
+        ).lower()
+        if "ha-ctl" in cmd_str or "supervisor/core/api" in cmd_str:
+            if " call " in f" {cmd_str} " or "/services/" in cmd_str:
+                return ("ha", "Updating Home Assistant…")
+            return ("ha", "Checking Home Assistant…")
+        if "git " in cmd_str:
+            return ("code", "Running git…")
+        return ("cmd", "Running command…")
+
+    if low in ("search_web", "google_search", "web_search"):
+        return ("search", "Searching web…")
+    if low in ("browse", "google:browse", "fetch_url", "read_url", "browser"):
+        return ("web", "Reading web page…")
+    if low in (
+        "read_file",
+        "view_file",
+        "find_by_name",
+        "grep_search",
+        "list_dir",
+        "view_file_outline",
+    ):
+        return ("read", "Reading files…")
+    if low in ("write_to_file", "replace_file_content", "multi_replace_file_content", "edit_file"):
+        return ("write", "Editing files…")
+    if "subagent" in low or "swarm" in low:
+        return ("agent", "Consulting subagent…")
+
+    safe_name = re.sub(r"[^A-Za-z0-9_.:-]", "", name)[:32] or "tool"
+    return ("tool", f"Using {safe_name}…")
+
+
+def _sanitize_filename(name: str, fallback: str = "file.bin") -> str:
+    base = Path(name).name if name else fallback
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", base).strip("._")
+    return (cleaned[:80] or fallback)
+
+
+def _format_duration_ms(ms: float | None) -> str:
+    if ms is None:
+        return "n/a"
+    if ms >= 1000:
+        return f"{ms / 1000.0:.2f}s"
+    return f"{ms:.0f}ms"
+
+
+_SENSITIVE_SUBPROCESS_ENV_KEYS: tuple[str, ...] = (
+    "TELEGRAM_BOT_TOKEN",
+    "MEMORY_SYNC_TOKEN",
+)
+
+
+def _agy_subprocess_env() -> dict[str, str]:
+    """Return a sanitized environment for `agy` subprocesses without bridge secrets."""
+    env = os.environ.copy()
+    for key in _SENSITIVE_SUBPROCESS_ENV_KEYS:
+        env.pop(key, None)
+    return env
+
+
+def _is_stale_conversation_error(msg: str) -> bool:
+    low = (msg or "").lower()
+    return "conversation" in low and any(
+        tok in low for tok in ("not found", "invalid", "corrupt", "expired", "unknown", "does not exist")
+    )
+
+
+@dataclass
+class TurnResult:
+    text: str
+    cancelled: bool = False
+    conversation_id: str | None = None
+    ttft_ms: float | None = None
+    first_tool_ms: float | None = None
+    total_ms: float = 0.0
+    tools_count: int = 0
+    usage: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
 class AgySession:
+    session_key: str
     chat_id: int
-    cmd: list[str]
+    thread_id: int
+    cmd_builder: Callable[[str | None], list[str]]
     workdir: str
-    proc: asyncio.subprocess.Process | None = None
-    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    model: str = ""
+    effort: str = ""
     conversation_id: str | None = None
     turns: int = 0
+    last_active_ts: float = field(default_factory=time.time)
+    proc: asyncio.subprocess.Process | None = None
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    busy: bool = False
     _stderr_task: asyncio.Task[None] | None = None
+    _spawned_with_resume: bool = False
 
     @property
     def alive(self) -> bool:
@@ -137,290 +343,3327 @@ class AgySession:
     async def start(self) -> None:
         if self.alive:
             return
-        log.info("Starting agy session for chat %s: %s", self.chat_id, " ".join(self.cmd))
+        cmd = self.cmd_builder(self.conversation_id)
+        self._spawned_with_resume = bool(self.conversation_id)
+        log.info(
+            "Starting agy session key=%s resume=%s: %s",
+            self.session_key,
+            self._spawned_with_resume,
+            " ".join(cmd),
+        )
         self.proc = await asyncio.create_subprocess_exec(
-            *self.cmd,
+            *cmd,
             cwd=self.workdir,
+            env=_agy_subprocess_env(),
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
-            limit=10 * 1024 * 1024,  # 10 MiB line buffer for large JSON events
+            limit=10 * 1024 * 1024,  # 10 MiB NDJSON line buffer
         )
-        self.conversation_id = None
-        self.turns = 0
+        self.last_active_ts = time.time()
         self._stderr_task = asyncio.create_task(self._drain_stderr())
 
+    async def prewarm(self) -> None:
+        async with self.lock:
+            try:
+                await self.start()
+            except Exception as exc:
+                log.warning("Prewarm failed for session %s: %s", self.session_key, exc)
+
     async def _drain_stderr(self) -> None:
-        assert self.proc is not None and self.proc.stderr is not None
+        proc = self.proc
+        if proc is None or proc.stderr is None:
+            return
         try:
             while True:
-                line = await self.proc.stderr.readline()
+                line = await proc.stderr.readline()
                 if not line:
                     break
                 text = line.decode("utf-8", errors="replace").rstrip()
                 if text:
-                    log.warning("[agy chat=%s stderr] %s", self.chat_id, text)
+                    log.warning("[agy %s stderr] %s", self.session_key, text)
         except asyncio.CancelledError:
             pass
 
-    async def close(self, force: bool = False) -> None:
-        if self.proc is None:
-            return
+    async def close(self, *, force: bool = False, keep_conversation_id: bool = False) -> None:
         proc = self.proc
         self.proc = None
         try:
-            if proc.returncode is None:
+            if proc is not None and proc.returncode is None:
                 if force:
-                    proc.terminate()
+                    try:
+                        proc.terminate()
+                    except ProcessLookupError:
+                        pass
                 elif proc.stdin is not None:
-                    proc.stdin.close()
+                    try:
+                        proc.stdin.close()
+                    except Exception:
+                        pass
                 try:
-                    await asyncio.wait_for(proc.wait(), timeout=5)
+                    await asyncio.wait_for(proc.wait(), timeout=5.0)
                 except asyncio.TimeoutError:
-                    proc.kill()
+                    try:
+                        proc.kill()
+                    except ProcessLookupError:
+                        pass
                     await proc.wait()
         finally:
             if self._stderr_task is not None:
                 self._stderr_task.cancel()
                 self._stderr_task = None
-            self.conversation_id = None
-            self.turns = 0
+            if not keep_conversation_id:
+                self.conversation_id = None
+                self.turns = 0
+            self._spawned_with_resume = False
 
-    async def ask(self, prompt: str, on_tool: Any = None) -> str:
+    async def close_locked(self, *, force: bool = False, keep_conversation_id: bool = False) -> None:
+        """Close the subprocess while holding self.lock so it never races with _ask_locked."""
         async with self.lock:
-            await self.start()
-            assert self.proc is not None and self.proc.stdin is not None and self.proc.stdout is not None
+            await self.close(force=force, keep_conversation_id=keep_conversation_id)
 
-            user_event = {
-                "event": "user",
-                "message": {"content": prompt},
-            }
-            payload = (json.dumps(user_event, ensure_ascii=False) + "\n").encode("utf-8")
-            self.proc.stdin.write(payload)
-            await self.proc.stdin.drain()
+    async def cancel_active_turn(self) -> None:
+        """Gracefully interrupt an in-flight turn via SIGINT, falling back to terminate/kill."""
+        proc = self.proc
+        if proc is None or proc.returncode is not None:
+            return
+        try:
+            proc.send_signal(signal.SIGINT)
+        except (ProcessLookupError, ValueError, OSError):
+            return
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=2.0)
+            return
+        except asyncio.TimeoutError:
+            pass
+        # If process stayed alive (either finished SIGINT turn or hung), force stop if still busy
+        if self.busy and self.proc is proc and proc.returncode is None:
+            await self.close(force=True, keep_conversation_id=True)
 
-            text_deltas: list[str] = []
-            tools_used: list[str] = []
+    async def ask(
+        self,
+        prompt: str,
+        *,
+        on_sent: Callable[[], Any] | None = None,
+        on_text_delta: Callable[[str], Awaitable[None]] | None = None,
+        on_tool_start: Callable[[int, str, dict[str, Any]], Awaitable[None]] | None = None,
+        on_tool_done: Callable[[int, str], Awaitable[None]] | None = None,
+        cancel_event: asyncio.Event | None = None,
+    ) -> TurnResult:
+        async with self.lock:
+            self.busy = True
+            self.last_active_ts = time.time()
+            try:
+                return await self._ask_locked(
+                    prompt,
+                    on_sent=on_sent,
+                    on_text_delta=on_text_delta,
+                    on_tool_start=on_tool_start,
+                    on_tool_done=on_tool_done,
+                    cancel_event=cancel_event,
+                    allow_resume_retry=True,
+                )
+            finally:
+                self.busy = False
+                self.last_active_ts = time.time()
 
-            while True:
-                raw_line = await self.proc.stdout.readline()
-                if not raw_line:
-                    code = await self.proc.wait()
-                    self.proc = None
-                    if text_deltas:
-                        return "".join(text_deltas)
-                    raise RuntimeError(f"agy process exited unexpectedly (exit code {code})")
+    async def _ask_locked(
+        self,
+        prompt: str,
+        *,
+        on_sent: Callable[[], Any] | None,
+        on_text_delta: Callable[[str], Awaitable[None]] | None,
+        on_tool_start: Callable[[int, str, dict[str, Any]], Awaitable[None]] | None,
+        on_tool_done: Callable[[int, str], Awaitable[None]] | None,
+        cancel_event: asyncio.Event | None,
+        allow_resume_retry: bool,
+    ) -> TurnResult:
+        t0 = time.monotonic()
+        await self.start()
+        proc = self.proc
+        assert proc is not None and proc.stdin is not None and proc.stdout is not None
+        stdin = proc.stdin
+        stdout = proc.stdout
 
-                line = raw_line.decode("utf-8", errors="replace").strip()
-                if not line:
-                    continue
+        user_event = {
+            "event": "user",
+            "message": {"content": prompt},
+        }
+        payload = (json.dumps(user_event, ensure_ascii=False) + "\n").encode("utf-8")
+        try:
+            stdin.write(payload)
+            await stdin.drain()
+        except (BrokenPipeError, ConnectionResetError):
+            if self.proc is proc:
+                await self.close(force=True, keep_conversation_id=not allow_resume_retry)
+            if allow_resume_retry:
+                self.conversation_id = None
+                return await self._ask_locked(
+                    prompt,
+                    on_sent=on_sent,
+                    on_text_delta=on_text_delta,
+                    on_tool_start=on_tool_start,
+                    on_tool_done=on_tool_done,
+                    cancel_event=cancel_event,
+                    allow_resume_retry=False,
+                )
+            raise
 
+        # Critical-path: fire reactions / typing / initial thinking draft right after stdin drain
+        if on_sent is not None:
+            res_cb = on_sent()
+            if asyncio.iscoroutine(res_cb):
+                await res_cb
+
+        text_deltas: list[str] = []
+        seen_tool_steps: set[int] = set()
+        done_tool_steps: set[int] = set()
+        synthetic_step = 0
+        ttft_ms: float | None = None
+        first_tool_ms: float | None = None
+        usage: dict[str, Any] = {}
+
+        while True:
+            raw_line = await stdout.readline()
+            if not raw_line:
+                code = await proc.wait()
+                was_resumed = self._spawned_with_resume
+                if self.proc is proc:
+                    await self.close(force=False, keep_conversation_id=True)
+                else:
+                    self._spawned_with_resume = False
+                total_ms = (time.monotonic() - t0) * 1000.0
+
+                if cancel_event is not None and cancel_event.is_set():
+                    return TurnResult(
+                        text="".join(text_deltas).strip(),
+                        cancelled=True,
+                        conversation_id=self.conversation_id,
+                        ttft_ms=ttft_ms,
+                        first_tool_ms=first_tool_ms,
+                        total_ms=total_ms,
+                        tools_count=len(seen_tool_steps),
+                        usage=usage,
+                    )
+
+                if allow_resume_retry and was_resumed and not seen_tool_steps and not text_deltas:
+                    log.warning(
+                        "Resumed agy session %s exited early (rc=%s); retrying fresh without --conversation",
+                        self.session_key,
+                        code,
+                    )
+                    self.conversation_id = None
+                    return await self._ask_locked(
+                        prompt,
+                        on_sent=None,
+                        on_text_delta=on_text_delta,
+                        on_tool_start=on_tool_start,
+                        on_tool_done=on_tool_done,
+                        cancel_event=cancel_event,
+                        allow_resume_retry=False,
+                    )
+
+                if text_deltas:
+                    return TurnResult(
+                        text="".join(text_deltas).strip(),
+                        cancelled=False,
+                        conversation_id=self.conversation_id,
+                        ttft_ms=ttft_ms,
+                        first_tool_ms=first_tool_ms,
+                        total_ms=total_ms,
+                        tools_count=len(seen_tool_steps),
+                        usage=usage,
+                    )
+                raise RuntimeError(f"agy process exited unexpectedly (exit code {code})")
+
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if not line:
+                continue
+            try:
+                evt = json.loads(line)
+            except json.JSONDecodeError:
+                log.debug("Non-JSON stdout from agy %s: %s", self.session_key, line[:200])
+                continue
+
+            evt_type = evt.get("event")
+
+            if evt_type == "init":
+                init_data = evt.get("init") or evt
+                conv_id = evt.get("conversation_id") or init_data.get("conversation_id")
+                if conv_id:
+                    self.conversation_id = str(conv_id)
+
+            elif evt_type == "step_update":
+                step = evt.get("step_update") or evt
+                conv_id = step.get("conversation_id")
+                if conv_id:
+                    self.conversation_id = str(conv_id)
+                step_type = step.get("step_type")
+                state = (step.get("state") or "").upper()
+
+                if step_type == "agent_response":
+                    delta = step.get("text_delta")
+                    if delta:
+                        if ttft_ms is None:
+                            ttft_ms = (time.monotonic() - t0) * 1000.0
+                        text_deltas.append(delta)
+                        if on_text_delta is not None and not (
+                            cancel_event is not None and cancel_event.is_set()
+                        ):
+                            await on_text_delta(delta)
+
+                elif step_type == "tool":
+                    raw_idx = step.get("step_index")
+                    if isinstance(raw_idx, int):
+                        s_idx = raw_idx
+                    else:
+                        synthetic_step -= 1
+                        s_idx = synthetic_step
+                    tool_info = step.get("tool_info") or {}
+                    tool_name = step.get("tool_name") or tool_info.get("name") or "tool"
+
+                    if s_idx not in seen_tool_steps:
+                        seen_tool_steps.add(s_idx)
+                        if first_tool_ms is None:
+                            first_tool_ms = (time.monotonic() - t0) * 1000.0
+                        if on_tool_start is not None and not (
+                            cancel_event is not None and cancel_event.is_set()
+                        ):
+                            await on_tool_start(s_idx, str(tool_name), tool_info)
+
+                    if state == "DONE" and s_idx not in done_tool_steps:
+                        done_tool_steps.add(s_idx)
+                        if on_tool_done is not None and not (
+                            cancel_event is not None and cancel_event.is_set()
+                        ):
+                            await on_tool_done(s_idx, str(tool_name))
+
+            elif evt_type == "result":
+                res = evt.get("result") or evt
+                conv_id = res.get("conversation_id") or evt.get("conversation_id")
+                if conv_id:
+                    self.conversation_id = str(conv_id)
+                if isinstance(res.get("usage"), dict):
+                    usage = res["usage"]
+                total_ms = (time.monotonic() - t0) * 1000.0
+                status = (res.get("status") or "SUCCESS").upper()
+
+                if status in ("INTERRUPTED", "CANCELED") or (
+                    cancel_event is not None and cancel_event.is_set()
+                ):
+                    return TurnResult(
+                        text=(res.get("response") or "".join(text_deltas)).strip(),
+                        cancelled=True,
+                        conversation_id=self.conversation_id,
+                        ttft_ms=ttft_ms,
+                        first_tool_ms=first_tool_ms,
+                        total_ms=total_ms,
+                        tools_count=len(seen_tool_steps),
+                        usage=usage,
+                    )
+
+                if status != "SUCCESS":
+                    if (
+                        allow_resume_retry
+                        and self._spawned_with_resume
+                        and not seen_tool_steps
+                        and not text_deltas
+                    ):
+                        log.warning(
+                            "Resumed agy session %s returned %s; retrying fresh without --conversation",
+                            self.session_key,
+                            status,
+                        )
+                        await self.close(force=True, keep_conversation_id=False)
+                        return await self._ask_locked(
+                            prompt,
+                            on_sent=None,
+                            on_text_delta=on_text_delta,
+                            on_tool_start=on_tool_start,
+                            on_tool_done=on_tool_done,
+                            cancel_event=cancel_event,
+                            allow_resume_retry=False,
+                        )
+                    err = res.get("error") or res.get("message") or f"status={status}"
+                    raise RuntimeError(f"Antigravity returned {status}: {err}")
+
+                self.turns += 1
+                self._spawned_with_resume = False
+                response_text = (res.get("response") or "".join(text_deltas)).strip()
+                return TurnResult(
+                    text=response_text or "(completed with no text output)",
+                    cancelled=False,
+                    conversation_id=self.conversation_id,
+                    ttft_ms=ttft_ms,
+                    first_tool_ms=first_tool_ms,
+                    total_ms=total_ms,
+                    tools_count=len(seen_tool_steps),
+                    usage=usage,
+                )
+
+
+class StreamResponder:
+    """
+    Per-turn streaming progress & partial-reply controller.
+
+    Private chats (`streaming_mode` in auto|draft):
+      - `sendRichMessageDraft` with `<tg-thinking>...</tg-thinking>` + `can_stop=True`
+      - Automatic fallback on 400 -> `sendMessageDraft` -> `edit` (when auto) -> `off`
+      - Throttled flushes (`0.4s`, min 20 chars or `0.6s`) + 18s TTL heartbeat
+    Group chats (or `streaming_mode == "edit"`):
+      - First `sendMessage` on first `text_delta`, throttled `editMessageText` >= 1.5s
+        (capped at 15 edits/turn), ignoring `message is not modified`
+    """
+
+    def __init__(
+        self,
+        tg: TelegramAPI,
+        *,
+        chat_id: int,
+        chat_type: str,
+        thread_id: int | None,
+        reply_to_msg_id: int | None,
+        business_connection_id: str | None,
+        streaming_mode: str,
+        rich_mode: str,
+        show_tool_activity: bool,
+        draft_id: int | None,
+        ai_action_icons: dict[str, tuple[str, str]] | None = None,
+    ) -> None:
+        self.tg = tg
+        self.chat_id = chat_id
+        self.chat_type = chat_type
+        self.thread_id = thread_id or None
+        self.reply_to_msg_id = reply_to_msg_id
+        self.business_connection_id = business_connection_id
+        self.streaming_mode = streaming_mode
+        self.rich_mode = rich_mode
+        self.show_tool_activity = show_tool_activity
+        self.draft_id = draft_id
+        self.ai_action_icons = ai_action_icons or {}
+
+        self._lock = asyncio.Lock()
+        self._locked = False
+        self._heartbeat_task: asyncio.Task[None] | None = None
+        self._buffer: list[str] = []
+        self._tool_steps: list[tuple[int, str, str, bool]] = []  # (idx, category, label, done)
+        self._last_flush_ts: float = 0.0
+        self._last_flushed_len: int = 0
+        self._next_allowed_ts: float = 0.0
+        self._edit_msg_id: int | None = None
+        self._edit_count: int = 0
+        self._last_sent_content: str = ""
+
+        # Decide initial transport
+        is_private = (chat_type == "private") and not business_connection_id
+        if streaming_mode == "off":
+            self.transport = "off"
+        elif is_private and streaming_mode in ("auto", "draft") and draft_id:
+            if streaming_mode == "auto" and rich_mode != "off":
+                self.transport = "rich_draft"
+            else:
+                self.transport = "plain_draft"
+        elif streaming_mode in ("auto", "edit"):
+            self.transport = "edit"
+        else:
+            self.transport = "off"
+
+    @property
+    def edit_message_id(self) -> int | None:
+        return self._edit_msg_id
+
+    @property
+    def current_text(self) -> str:
+        return "".join(self._buffer)
+
+    async def start_thinking(self) -> None:
+        """Send initial native Thinking indicator (private draft modes only)."""
+        if self.transport not in ("rich_draft", "plain_draft"):
+            return
+        await self._flush(force=True)
+        if not self._locked and self.transport in ("rich_draft", "plain_draft"):
+            self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
+
+    async def _heartbeat_loop(self) -> None:
+        try:
+            while not self._locked and self.transport in ("rich_draft", "plain_draft"):
+                await asyncio.sleep(5.0)
+                if self._locked or self.transport not in ("rich_draft", "plain_draft"):
+                    break
+                if (time.monotonic() - self._last_flush_ts) >= 18.0:
+                    await self._flush(force=True)
+        except asyncio.CancelledError:
+            pass
+
+    async def on_tool_start(self, step_index: int, tool_name: str, tool_info: dict[str, Any]) -> None:
+        if not self.show_tool_activity or self._locked:
+            return
+        cat, label = friendly_tool_label(tool_name, tool_info)
+        self._tool_steps.append((step_index, cat, label, False))
+        if len(self._tool_steps) > 6:
+            self._tool_steps = self._tool_steps[-6:]
+        if self.transport in ("rich_draft", "plain_draft"):
+            await self._flush(force=True)
+
+    async def on_tool_done(self, step_index: int, tool_name: str) -> None:
+        if not self.show_tool_activity or self._locked:
+            return
+        for idx, (s_idx, cat, label, _done) in enumerate(self._tool_steps):
+            if s_idx == step_index:
+                self._tool_steps[idx] = (s_idx, cat, label, True)
+                break
+        if self.transport == "rich_draft":
+            await self._flush(force=False)
+
+    async def on_text_delta(self, delta: str) -> None:
+        if self._locked or not delta:
+            return
+        self._buffer.append(delta)
+        if self.transport == "off":
+            return
+        now = time.monotonic()
+        elapsed = now - self._last_flush_ts
+        cur_len = sum(len(s) for s in self._buffer)
+        delta_len = cur_len - self._last_flushed_len
+
+        if self.transport in ("rich_draft", "plain_draft"):
+            if self._last_flushed_len == 0 or (elapsed >= 0.4 and (delta_len >= 20 or elapsed >= 0.6)):
+                await self._flush(force=False)
+        elif self.transport == "edit":
+            if self._edit_msg_id is None:
+                await self._flush(force=True)
+            elif self._edit_count < 15 and elapsed >= 1.5 and delta_len >= 15:
+                await self._flush(force=False)
+
+    def _render_thinking_html(self) -> str:
+        if not self._tool_steps or not self.show_tool_activity:
+            return "<tg-thinking>Thinking…</tg-thinking>"
+        lines: list[str] = []
+        for _idx, cat, label, done in self._tool_steps:
+            esc_lbl = html_lib.escape(label)
+            if done:
+                lines.append(f"✓ {esc_lbl}")
+            else:
+                icon = self.ai_action_icons.get(cat)
+                if icon:
+                    emoji_id, fallback_em = icon
+                    lines.append(
+                        f'<tg-emoji emoji-id="{html_lib.escape(emoji_id)}">{fallback_em}</tg-emoji> {esc_lbl}'
+                    )
+                else:
+                    lines.append(esc_lbl)
+        return f"<tg-thinking>{'<br>'.join(lines)}</tg-thinking>"
+
+    def _render_rich_draft_html(self) -> str:
+        thinking = self._render_thinking_html()
+        partial = self.current_text.strip()
+        if not partial:
+            return thinking
+        # Cap draft preview safely below 32768 UTF-8 chars
+        preview_src = partial if len(partial) <= 28000 else ("…\n" + partial[-27900:])
+        body_html = markdown_to_telegram_html(preview_src)
+        # Keep block-level <pre> and <blockquote> outside <p>...</p> for valid Rich HTML
+        block_re = re.compile(
+            r"(<pre>.*?</pre>|<blockquote(?:\s+expandable)?>.*?</blockquote>)",
+            re.DOTALL,
+        )
+        parts: list[str] = [thinking]
+        for seg in block_re.split(body_html):
+            if not seg or not seg.strip():
+                continue
+            if block_re.fullmatch(seg):
+                parts.append(seg)
+            else:
+                for para in re.split(r"\n{2,}", seg.strip()):
+                    p_txt = para.strip()
+                    if p_txt:
+                        parts.append(f"<p>{p_txt}</p>")
+        return "\n".join(parts)
+
+    def _render_plain_draft_text(self) -> str:
+        partial = sanitize_file_links(self.current_text).strip()
+        if not partial:
+            if self._tool_steps and self.show_tool_activity:
+                active = [lbl for _, _, lbl, done in self._tool_steps if not done]
+                return active[-1] if active else ""
+            return ""
+        if len(partial) > 4000:
+            return "…\n" + partial[-3990:]
+        return partial
+
+    async def _flush(self, *, force: bool) -> None:
+        async with self._lock:
+            if self._locked or self.transport == "off":
+                return
+            now = time.monotonic()
+            if now < self._next_allowed_ts:
+                return
+            if not force and self.transport in ("rich_draft", "plain_draft") and (now - self._last_flush_ts) < 0.35:
+                return
+
+            if self.transport == "rich_draft":
+                assert self.draft_id is not None
+                rich_html = self._render_rich_draft_html()
                 try:
-                    evt = json.loads(line)
-                except json.JSONDecodeError:
-                    log.debug("Non-JSON stdout line from agy: %s", line)
-                    continue
+                    await self.tg.send_rich_message_draft(
+                        self.chat_id,
+                        self.draft_id,
+                        {"html": rich_html},
+                        message_thread_id=self.thread_id,
+                        can_stop=True,
+                        keep_on_stop=False,
+                    )
+                    self._last_flush_ts = time.monotonic()
+                    self._last_flushed_len = sum(len(s) for s in self._buffer)
+                    return
+                except TelegramAPIError as exc:
+                    if exc.is_rate_limit and exc.retry_after is not None:
+                        self._next_allowed_ts = time.monotonic() + exc.retry_after + 0.2
+                        return
+                    if exc.is_bad_request:
+                        log.debug(
+                            "sendRichMessageDraft 400 (%s); falling back to sendMessageDraft",
+                            exc.description,
+                        )
+                        self.transport = "plain_draft"
+                        # Fall through immediately to plain_draft
+                    else:
+                        log.debug("sendRichMessageDraft error: %s", exc)
+                        return
+                except Exception as exc:
+                    log.debug("sendRichMessageDraft error: %s", exc)
+                    return
 
-                evt_type = evt.get("event")
+            if self.transport == "plain_draft":
+                assert self.draft_id is not None
+                draft_text = self._render_plain_draft_text()
+                try:
+                    await self.tg.send_message_draft(
+                        self.chat_id,
+                        self.draft_id,
+                        text=draft_text,
+                        message_thread_id=self.thread_id,
+                        can_stop=True,
+                        keep_on_stop=False,
+                    )
+                    self._last_flush_ts = time.monotonic()
+                    self._last_flushed_len = sum(len(s) for s in self._buffer)
+                    return
+                except TelegramAPIError as exc:
+                    if exc.is_rate_limit and exc.retry_after is not None:
+                        self._next_allowed_ts = time.monotonic() + exc.retry_after + 0.2
+                        return
+                    if exc.is_bad_request:
+                        log.debug(
+                            "sendMessageDraft 400 (%s); falling back to %s",
+                            exc.description,
+                            "edit" if self.streaming_mode == "auto" else "off",
+                        )
+                        self.transport = "edit" if self.streaming_mode == "auto" else "off"
+                    else:
+                        log.debug("sendMessageDraft error: %s", exc)
+                        return
+                except Exception as exc:
+                    log.debug("sendMessageDraft error: %s", exc)
+                    return
 
-                if evt_type == "init":
-                    init_data = evt.get("init") or evt
-                    conv_id = init_data.get("conversation_id")
-                    if conv_id:
-                        self.conversation_id = conv_id
+            if self.transport == "edit":
+                partial = sanitize_file_links(self.current_text).strip()
+                if not partial:
+                    return
+                preview = partial if len(partial) <= 3900 else (partial[:3890] + "…")
+                if preview == self._last_sent_content:
+                    return
+                try:
+                    if self._edit_msg_id is None:
+                        reply_params = (
+                            {"message_id": self.reply_to_msg_id, "allow_sending_without_reply": True}
+                            if self.reply_to_msg_id is not None
+                            else None
+                        )
+                        msg = await self.tg.send_message(
+                            self.chat_id,
+                            preview,
+                            message_thread_id=self.thread_id,
+                            business_connection_id=self.business_connection_id,
+                            reply_parameters=reply_params,
+                            link_preview_options={"is_disabled": True},
+                        )
+                        self._edit_msg_id = msg.get("message_id")
+                    else:
+                        if self._edit_count >= 15:
+                            return
+                        await self.tg.edit_message_text(
+                            preview,
+                            chat_id=self.chat_id,
+                            message_id=self._edit_msg_id,
+                            business_connection_id=self.business_connection_id,
+                            link_preview_options={"is_disabled": True},
+                            retry_on_429=False,
+                        )
+                        self._edit_count += 1
+                    self._last_sent_content = preview
+                    self._last_flush_ts = time.monotonic()
+                    self._last_flushed_len = sum(len(s) for s in self._buffer)
+                except TelegramAPIError as exc:
+                    if exc.is_not_modified:
+                        return
+                    if exc.is_rate_limit and exc.retry_after is not None:
+                        self._next_allowed_ts = time.monotonic() + exc.retry_after + 0.2
+                        return
+                    log.debug("edit stream failed: %s", exc)
+                except Exception as exc:
+                    log.debug("edit stream failed: %s", exc)
 
-                elif evt_type == "step_update":
-                    step = evt.get("step_update") or evt
-                    step_type = step.get("step_type")
-                    if step_type == "agent_response":
-                        delta = step.get("text_delta")
-                        if delta:
-                            text_deltas.append(delta)
-                    elif step_type == "tool":
-                        tool_name = step.get("tool_name") or (step.get("tool_info") or {}).get("name")
-                        if tool_name and (not tools_used or tools_used[-1] != tool_name):
-                            tools_used.append(tool_name)
-                            if on_tool is not None:
-                                await on_tool(tool_name)
+    async def lock_and_stop(self) -> None:
+        """Freeze the preview writer so no late delta or heartbeat revives a stopped draft."""
+        async with self._lock:
+            self._locked = True
+            if self._heartbeat_task is not None:
+                self._heartbeat_task.cancel()
+                self._heartbeat_task = None
 
-                elif evt_type == "result":
-                    self.turns += 1
-                    res = evt.get("result") or evt
-                    conv_id = res.get("conversation_id")
-                    if conv_id:
-                        self.conversation_id = conv_id
+    async def finalize(
+        self,
+        final_markdown: str,
+        *,
+        reply_parameters: dict[str, Any] | None = None,
+        reply_markup: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Send (or finalize edited message with) the persistent reply."""
+        await self.lock_and_stop()
+        text = (final_markdown or "").strip() or "(completed with no text output)"
 
-                    status = (res.get("status") or "SUCCESS").upper()
-                    if status != "SUCCESS":
-                        err = res.get("error") or res.get("message") or f"status={status}"
-                        raise RuntimeError(f"Antigravity returned {status}: {err}")
+        if self._edit_msg_id is not None:
+            mode = self.rich_mode
+            use_rich = (mode == "on") or (mode == "auto" and needs_rich_message(text))
+            sent: list[dict[str, Any]] = []
+            if use_rich and len(sanitize_rich_markdown(text)) <= TELEGRAM_RICH_MAX_LEN - 768:
+                rich_md = sanitize_rich_markdown(text)
+                try:
+                    res = await self.tg.edit_message_text(
+                        chat_id=self.chat_id,
+                        message_id=self._edit_msg_id,
+                        rich_message={"markdown": rich_md},
+                        reply_markup=reply_markup,
+                        business_connection_id=self.business_connection_id,
+                    )
+                    if isinstance(res, dict):
+                        sent.append(res)
+                    return sent
+                except TelegramAPIError as exc:
+                    if exc.is_not_modified:
+                        return sent
+                    if not exc.is_bad_request:
+                        raise
+                    log.debug("editMessageText(rich) 400 (%s); falling back to HTML", exc.description)
 
-                    response_text = res.get("response") or "".join(text_deltas)
-                    return response_text.strip() or "(completed with no text output)"
+            chunks = split_markdown_chunks(text, limit=3800) or [text]
+            first_html = markdown_to_telegram_html(chunks[0])
+            try:
+                res = await self.tg.edit_message_text(
+                    first_html,
+                    chat_id=self.chat_id,
+                    message_id=self._edit_msg_id,
+                    parse_mode="HTML",
+                    reply_markup=reply_markup if len(chunks) == 1 else None,
+                    link_preview_options={"is_disabled": True},
+                    business_connection_id=self.business_connection_id,
+                )
+                if isinstance(res, dict):
+                    sent.append(res)
+            except TelegramAPIError as exc:
+                if exc.is_not_modified:
+                    pass
+                elif exc.is_bad_request:
+                    plain = sanitize_file_links(chunks[0])[:TELEGRAM_TEXT_MAX_LEN]
+                    try:
+                        res = await self.tg.edit_message_text(
+                            plain,
+                            chat_id=self.chat_id,
+                            message_id=self._edit_msg_id,
+                            reply_markup=reply_markup if len(chunks) == 1 else None,
+                            link_preview_options={"is_disabled": True},
+                            business_connection_id=self.business_connection_id,
+                        )
+                        if isinstance(res, dict):
+                            sent.append(res)
+                    except TelegramAPIError as exc2:
+                        if not exc2.is_not_modified:
+                            raise
+                else:
+                    raise
+
+            if len(chunks) > 1:
+                overflow_md = "\n\n".join(chunks[1:])
+                more = await self.tg.send_formatted_text(
+                    self.chat_id,
+                    overflow_md,
+                    rich_mode="off",
+                    message_thread_id=self.thread_id,
+                    business_connection_id=self.business_connection_id,
+                    reply_markup=reply_markup,
+                )
+                sent.extend(more)
+            return sent
+
+        return await self.tg.send_formatted_text(
+            self.chat_id,
+            text,
+            rich_mode=self.rich_mode,
+            message_thread_id=self.thread_id,
+            business_connection_id=self.business_connection_id,
+            reply_parameters=reply_parameters,
+            reply_markup=reply_markup,
+        )
+
+
+@dataclass
+class ActiveGeneration:
+    draft_id: int
+    chat_id: int
+    thread_id: int
+    session: AgySession
+    cancel_event: asyncio.Event
+    responder: StreamResponder
 
 
 class BridgeBot:
-    def __init__(self) -> None:
+    def __init__(self, *, tg: TelegramAPI | None = None) -> None:
         token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
-        if not token:
+        if not token and tg is None:
             sys.exit("Error: TELEGRAM_BOT_TOKEN environment variable is required.")
 
         allowed_raw = os.environ.get("ALLOWED_USER_IDS", "").strip()
         if not allowed_raw:
-            sys.exit("Error: ALLOWED_USER_IDS environment variable is required (comma-separated Telegram user IDs).")
-        self.allowed_users = parse_allowed_ids(allowed_raw)
+            sys.exit(
+                "Error: ALLOWED_USER_IDS environment variable is required (comma-separated Telegram user IDs)."
+            )
+        allowed_list = parse_id_list(allowed_raw)
+        if not allowed_list:
+            sys.exit("Error: ALLOWED_USER_IDS must contain at least one numeric Telegram user ID.")
+        self.owner_user_id: int = allowed_list[0]
+        self.allowed_users: set[int] = set(allowed_list)
 
-        self.agy_bin = os.environ.get("AGY_BIN", "agy").strip()
+        # Core CLI & workspace paths
+        self.agy_bin = os.environ.get("AGY_BIN", "agy").strip() or "agy"
         self.workdir = str(Path(os.environ.get("AGY_WORKDIR", os.getcwd())).expanduser().resolve())
-        self.agy_cmd = self._build_agy_cmd()
-        self.show_tools = os.environ.get("SHOW_TOOL_ACTIVITY", "1") == "1"
+        self.agy_mode = os.environ.get("AGY_MODE", "auto").strip().lower() or "auto"
+        self.default_model = os.environ.get("AGY_MODEL", "").strip()
+        self.default_effort = os.environ.get("AGY_EFFORT", "").strip().lower()
+        self.agy_extra_args = os.environ.get("AGY_EXTRA_ARGS", "").strip()
 
-        self.tg = TelegramAPI(token)
-        self.sessions: dict[int, AgySession] = {}
+        # Persona options
+        self.persona_style = os.environ.get("PERSONA_STYLE", "butler").strip().lower() or "butler"
+        self.owner_name = os.environ.get("OWNER_NAME", "").strip()
+
+        # Telegram Bot API 10.5 AI Agents & Group Chat options
+        self.streaming_mode = os.environ.get("STREAMING_MODE", "auto").strip().lower() or "auto"
+        self.rich_messages = os.environ.get("RICH_MESSAGES", "auto").strip().lower() or "auto"
+        self.show_tools = parse_bool(os.environ.get("SHOW_TOOL_ACTIVITY", "true"), default=True)
+        self.group_mode = os.environ.get("GROUP_MODE", "mention").strip().lower() or "mention"
+        self.allowed_group_ids: set[int] = set(parse_id_list(os.environ.get("ALLOWED_GROUP_IDS", "")))
+
+        raw_proc_react = os.environ.get("GROUP_PROCESSING_REACTION", "👀")
+        self.group_processing_reaction = self._resolve_reaction_option(
+            "GROUP_PROCESSING_REACTION", raw_proc_react, fallback=("emoji", "👀")
+        )
+        raw_done_react = os.environ.get("GROUP_DONE_REACTION", "")
+        self.group_done_reaction = self._resolve_reaction_option(
+            "GROUP_DONE_REACTION", raw_done_react, fallback=(None, None)
+        )
+
+        self.enable_private_topics = parse_bool(os.environ.get("ENABLE_PRIVATE_TOPICS", "true"), True)
+        self.enable_guest_mode = parse_bool(os.environ.get("ENABLE_GUEST_MODE", "false"), False)
+        self.enable_inline_mode = parse_bool(os.environ.get("ENABLE_INLINE_MODE", "false"), False)
+        self.enable_business_mode = parse_bool(os.environ.get("ENABLE_BUSINESS_MODE", "false"), False)
+        self.allow_bot_to_bot = parse_bool(os.environ.get("ALLOW_BOT_TO_BOT", "false"), False)
+        self.allowed_bot_ids: set[int] = set(parse_id_list(os.environ.get("ALLOWED_BOT_IDS", "")))
+        self.auto_configure_bot_settings = parse_bool(
+            os.environ.get("AUTO_CONFIGURE_BOT_SETTINGS", "true"), True
+        )
+
+        # Latency & session management
+        self.prewarm_sessions = max(0, parse_int(os.environ.get("PREWARM_SESSIONS", "1"), 1))
+        self.max_live_sessions = max(1, parse_int(os.environ.get("MAX_LIVE_SESSIONS", "4"), 4))
+        self.session_idle_timeout_min = max(
+            5, parse_int(os.environ.get("SESSION_IDLE_TIMEOUT_MIN", "60"), 60)
+        )
+
+        # Persistent State & Memory
+        default_state = Path(self.workdir).parent / "state.json"
+        self.state_store = SessionStateStore(
+            Path(os.environ.get("STATE_FILE", str(default_state))).expanduser()
+        )
+        default_mem_dir = Path(self.workdir) / "memory"
+        mem_dir = Path(os.environ.get("MEMORY_DIR", str(default_mem_dir))).expanduser()
+        proto_tpl_raw = os.environ.get("MEMORY_PROTOCOL_TEMPLATE", "").strip()
+        proto_tpl = Path(proto_tpl_raw) if proto_tpl_raw else None
+        self.memory = MemoryManager(
+            memory_dir=mem_dir,
+            protocol_template=proto_tpl,
+            repo=os.environ.get("MEMORY_SYNC_REPO", ""),
+            token=os.environ.get("MEMORY_SYNC_TOKEN", ""),
+            branch=os.environ.get("MEMORY_SYNC_BRANCH", "main"),
+            sync_interval_sec=parse_int(os.environ.get("MEMORY_SYNC_INTERVAL_SEC", "300"), 300),
+            dream_hour=parse_int(os.environ.get("MEMORY_DREAM_HOUR", "4"), 4),
+            dream_model=os.environ.get("MEMORY_DREAM_MODEL", "gemini-4-hydrogen-medium"),
+            extra_secrets=[token] if token else None,
+        )
+
+        # Runtime state
+        self.tg = tg or TelegramAPI(token)
+        self.bot_id: int = 0
+        self.bot_username: str = ""
+        self.bot_usernames: set[str] = set()
+        self.ai_action_icons: dict[str, tuple[str, str]] = {}
+
+        self.sessions: dict[str, AgySession] = {}
+        self.active_generations: dict[int, ActiveGeneration] = {}
+        self.active_turns: dict[str, tuple[asyncio.Event, StreamResponder]] = {}
+        self._draft_counter: int = secrets.randbelow(2**30) + 1
+        self._reaction_unsupported_chats: set[int] = set()
+        self._implicit_topics: set[tuple[int, int]] = set()
+        self._media_groups: dict[str, list[dict[str, Any]]] = {}
+        self._media_group_timers: dict[str, asyncio.Task[None]] = {}
+        self._business_connections: dict[str, dict[str, Any]] = {}
+        self._inline_queries: OrderedDict[str, str] = OrderedDict()
+
+        # Bot-to-Bot loop prevention state
+        self._b2b_recent_hashes: dict[tuple[int, int], list[tuple[float, str]]] = {}
+        self._b2b_last_ts: dict[tuple[int, int], float] = {}
+        self._b2b_consecutive: dict[int, int] = {}
+
         self._stop_event = asyncio.Event()
+        self._idle_task: asyncio.Task[None] | None = None
 
-    def _build_agy_cmd(self) -> list[str]:
-        cmd = [
+    @staticmethod
+    def _resolve_reaction_option(
+        opt_name: str,
+        raw: str | None,
+        *,
+        fallback: tuple[str | None, str | None],
+    ) -> tuple[str | None, str | None]:
+        if raw is None or not str(raw).strip():
+            return (None, None)
+        kind, val = normalize_reaction_emoji(raw)
+        if kind is not None:
+            return (kind, val)
+        log.warning(
+            "%s=%r is not a valid Telegram reaction emoji. Valid options include: %s. Falling back to %r.",
+            opt_name,
+            raw,
+            " ".join(RECOMMENDED_PROCESSING_EMOJIS),
+            fallback[1] or "(disabled)",
+        )
+        return fallback
+
+    @staticmethod
+    def _reaction_payload(spec: tuple[str | None, str | None]) -> list[dict[str, Any]] | None:
+        kind, val = spec
+        if not kind or not val:
+            return None
+        if kind == "custom_emoji":
+            return [{"type": "custom_emoji", "custom_emoji_id": val}]
+        return [{"type": "emoji", "emoji": val}]
+
+    def _next_draft_id(self) -> int:
+        self._draft_counter = (self._draft_counter % (2**31 - 2)) + 1
+        return self._draft_counter
+
+    def _is_butler_dm(self, chat_type: str) -> bool:
+        return self.persona_style == "butler" and chat_type == "private"
+
+    def _owner_addr(self) -> str:
+        return f"Master {self.owner_name}" if self.owner_name else "Sir"
+
+    def _build_agy_cmd(
+        self,
+        *,
+        model: str | None = None,
+        effort: str | None = None,
+        conversation_id: str | None = None,
+        one_shot_prompt: str | None = None,
+        output_format: str = "stream-json",
+    ) -> list[str]:
+        return build_agy_cmd(
             self.agy_bin,
-            "--input-format",
-            "stream-json",
-            "--output-format",
-            "stream-json",
-        ]
-        mode = os.environ.get("AGY_MODE", "auto").strip().lower()
-        if mode in ("turbo", "always-proceed"):
-            cmd.append("--dangerously-skip-permissions")
-        elif mode and mode != "default":
-            cmd.extend(["--mode", mode])
-        model = os.environ.get("AGY_MODEL", "").strip()
-        if model:
-            cmd.extend(["--model", model])
-        effort = os.environ.get("AGY_EFFORT", "").strip().lower()
-        if effort:
-            cmd.extend(["--effort", effort])
-        extra = os.environ.get("AGY_EXTRA_ARGS", "").strip()
-        if extra:
-            cmd.extend(shlex.split(extra))
-        return cmd
+            mode=self.agy_mode,
+            model=self.default_model if model is None else model,
+            effort=self.default_effort if effort is None else effort,
+            extra_args=self.agy_extra_args,
+            conversation_id=conversation_id,
+            one_shot_prompt=one_shot_prompt,
+            output_format=output_format,
+        )
 
-    def get_session(self, chat_id: int) -> AgySession:
-        sess = self.sessions.get(chat_id)
-        if sess is None:
-            sess = AgySession(chat_id=chat_id, cmd=self.agy_cmd, workdir=self.workdir)
-            self.sessions[chat_id] = sess
+    def _session_key(self, chat_id: int, thread_id: int | None = None, *, prefix: str = "") -> str:
+        if prefix:
+            return f"{prefix}:{chat_id}"
+        return SessionStateStore.session_key(chat_id, thread_id)
+
+    def _any_session_busy(self) -> bool:
+        return any(s.busy for s in self.sessions.values())
+
+    async def _cancel_session_turn(self, session_key: str, sess: AgySession) -> None:
+        """Cancel any active turn for `session_key` across draft, edit, group, and off modes."""
+        active = self.active_turns.get(session_key)
+        if active is not None:
+            ev, resp = active
+            ev.set()
+            await resp.lock_and_stop()
+        for gen in list(self.active_generations.values()):
+            if gen.session is sess:
+                gen.cancel_event.set()
+                await gen.responder.lock_and_stop()
+        if sess.busy:
+            await sess.cancel_active_turn()
+
+    async def _enforce_live_session_cap(self, exclude_key: str) -> None:
+        alive = [s for k, s in self.sessions.items() if k != exclude_key and s.alive]
+        if len(alive) < self.max_live_sessions:
+            return
+        candidates = sorted(
+            (s for s in alive if not s.busy and not s.lock.locked()),
+            key=lambda s: s.last_active_ts,
+        )
+        while len(alive) >= self.max_live_sessions and candidates:
+            victim = candidates.pop(0)
+            if victim.busy or victim.lock.locked():
+                continue
+            async with victim.lock:
+                if victim.alive and not victim.busy:
+                    log.info("LRU-evicting idle agy session %s (preserving conversation_id)", victim.session_key)
+                    await victim.close(force=False, keep_conversation_id=True)
+            alive = [s for k, s in self.sessions.items() if k != exclude_key and s.alive]
+
+    def get_session(
+        self,
+        chat_id: int,
+        thread_id: int | None = None,
+        *,
+        prefix: str = "",
+    ) -> AgySession:
+        key = self._session_key(chat_id, thread_id, prefix=prefix)
+        sess = self.sessions.get(key)
+        if sess is not None:
+            return sess
+
+        stored = self.state_store.get(key) or {}
+        model = stored.get("model") if stored.get("model") is not None else self.default_model
+        effort = stored.get("effort") if stored.get("effort") is not None else self.default_effort
+        # Use add-on defaults when stored override is empty string
+        eff_model = model if model else self.default_model
+        eff_effort = effort if effort else self.default_effort
+
+        def _make_cmd(conv_id: str | None) -> list[str]:
+            return self._build_agy_cmd(
+                model=sess.model,
+                effort=sess.effort,
+                conversation_id=conv_id,
+            )
+
+        sess = AgySession(
+            session_key=key,
+            chat_id=chat_id,
+            thread_id=thread_id or 0,
+            cmd_builder=_make_cmd,
+            workdir=self.workdir,
+            model=eff_model,
+            effort=eff_effort,
+            conversation_id=stored.get("conversation_id") if not prefix else None,
+            turns=int(stored.get("turns") or 0),
+        )
+        self.sessions[key] = sess
         return sess
 
-    async def _typing_loop(self, chat_id: int, done: asyncio.Event) -> None:
+    # ------------------------------------------------------------------
+    # Startup bootstrap (Bot API 10.5)
+    # ------------------------------------------------------------------
+
+    async def bootstrap(self) -> None:
+        """Initialize memory, inspect BotFullInfo, configure Bot API 10.5 settings & commands."""
+        try:
+            await asyncio.to_thread(self.memory.ensure_initialized)
+            if self.memory.sync_enabled:
+                sync_msg = await self.memory.sync_now(reason="startup")
+                log.info("[memory-sync] startup: %s", sync_msg)
+        except Exception as exc:
+            log.warning("Memory initialization warning: %s", exc)
+
+        # 1. Fetch BotFullInfo via getMe
+        try:
+            me = await self.tg.get_me()
+            self.bot_id = int(me.get("id") or 0)
+            self.bot_username = str(me.get("username") or "").lstrip("@")
+            names = {self.bot_username.lower()} if self.bot_username else set()
+            for u in me.get("active_usernames") or []:
+                if isinstance(u, str) and u.strip():
+                    names.add(u.strip().lstrip("@").lower())
+            self.bot_usernames = names
+            log.info(
+                "Connected as @%s (id=%s, usernames=%s, topics=%s, sidebar=%s)",
+                self.bot_username,
+                self.bot_id,
+                sorted(self.bot_usernames),
+                me.get("has_topics_enabled"),
+                me.get("has_topic_sidebar"),
+            )
+        except Exception as exc:
+            log.warning("getMe failed on startup: %s", exc)
+
+        # 2. Optional Bot API 10.5 setMySettings
+        if self.auto_configure_bot_settings:
+            try:
+                await self.tg.set_my_settings(
+                    has_topics_enabled=self.enable_private_topics,
+                    allows_users_to_create_topics=self.enable_private_topics,
+                    has_topic_sidebar=self.enable_private_topics,
+                    can_join_groups=(self.group_mode != "off"),
+                    can_read_all_group_messages=(self.group_mode == "all"),
+                    supports_guest_queries=self.enable_guest_mode,
+                    supports_inline_queries=self.enable_inline_mode,
+                    can_connect_to_business=self.enable_business_mode,
+                    can_communicate_with_bots=self.allow_bot_to_bot,
+                    callback_query_mode="default",
+                )
+            except Exception as exc:
+                log.warning("setMySettings skipped/unsupported: %s", exc)
+
+        # 3. Register scoped commands via setMyCommands + menu button
+        await self._register_commands()
+
+        # 4. Optional AIActions sticker set for <tg-thinking> animated icons
+        try:
+            ss = await self.tg.get_sticker_set("AIActions")
+            self._parse_ai_action_stickers(ss)
+        except Exception as exc:
+            log.debug("AIActions sticker set not loaded (non-fatal): %s", exc)
+
+        # 5. Start memory background sync/dream loops + idle session sweeper
+        async def _memory_alert(alert_msg: str) -> None:
+            try:
+                await self.tg.send_formatted_text(
+                    self.owner_user_id,
+                    f"⚠️ **Memory Sync Alert**\n{alert_msg}",
+                    rich_mode="off",
+                )
+            except Exception as exc:
+                log.warning("Failed sending memory alert DM: %s", exc)
+
+        self.memory.start_background_loops(
+            self.agy_bin,
+            self.workdir,
+            on_alert=_memory_alert,
+            is_busy=self._any_session_busy,
+        )
+        self._idle_task = asyncio.create_task(self._idle_eviction_loop())
+
+        # 6. Pre-warm up to PREWARM_SESSIONS asynchronously
+        if self.prewarm_sessions > 0:
+            asyncio.create_task(self._prewarm_startup_sessions())
+
+    def _parse_ai_action_stickers(self, sticker_set: dict[str, Any]) -> None:
+        emoji_map = {
+            "🔎": "search",
+            "🔍": "search",
+            "🌐": "web",
+            "📄": "read",
+            "📖": "read",
+            "✏": "write",
+            "✍": "write",
+            "⚙": "cmd",
+            "💻": "code",
+            "🏠": "ha",
+            "🤖": "agent",
+        }
+        for st in sticker_set.get("stickers") or []:
+            cid = st.get("custom_emoji_id")
+            em = (st.get("emoji") or "").replace("\ufe0f", "")
+            if cid and em in emoji_map and emoji_map[em] not in self.ai_action_icons:
+                self.ai_action_icons[emoji_map[em]] = (str(cid), st.get("emoji") or em)
+
+    async def _register_commands(self) -> None:
+        private_cmds = [
+            {"command": "start", "description": "Welcome & quick overview"},
+            {"command": "help", "description": "Show commands & tips"},
+            {"command": "new", "description": "Start a fresh conversation (keeps memory)"},
+            {"command": "stop", "description": "Cancel active turn or reset session"},
+            {"command": "status", "description": "Session, model, latency & memory info"},
+            {"command": "topic", "description": "Create, rename, or delete a topic"},
+            {"command": "model", "description": "View or switch Antigravity model"},
+            {"command": "effort", "description": "View or switch reasoning effort"},
+            {"command": "memory", "description": "Inspect, search, sync, or dream memory"},
+            {"command": "remember", "description": "Save a fact to persistent memory"},
+            {"command": "forget", "description": "Remove matching facts from memory"},
+            {"command": "fast", "description": "One-shot fast query (Hydrogen Low)"},
+            {"command": "deep", "description": "One-shot deep query (Neon High)"},
+            {"command": "compact", "description": "Compact current conversation context"},
+        ]
+        group_cmds = [
+            {"command": "help", "description": "Show commands & tips"},
+            {"command": "new", "description": "Start a fresh conversation in this chat"},
+            {"command": "stop", "description": "Stop active turn"},
+            {"command": "status", "description": "Show session status (private)", "is_ephemeral": True},
+            {"command": "model", "description": "Switch model (private)", "is_ephemeral": True},
+            {"command": "effort", "description": "Switch effort (private)", "is_ephemeral": True},
+            {"command": "memory", "description": "Inspect memory (private)", "is_ephemeral": True},
+        ]
+        for scope in ({"type": "default"}, {"type": "all_private_chats"}):
+            try:
+                await self.tg.set_my_commands(private_cmds, scope=scope)
+            except Exception as exc:
+                log.warning("setMyCommands (%s) failed: %s", scope["type"], exc)
+
+        try:
+            await self.tg.set_my_commands(group_cmds, scope={"type": "all_group_chats"})
+        except TelegramAPIError as exc:
+            if exc.is_bad_request:
+                fallback = [{k: v for k, v in c.items() if k != "is_ephemeral"} for c in group_cmds]
+                try:
+                    await self.tg.set_my_commands(fallback, scope={"type": "all_group_chats"})
+                except Exception as exc2:
+                    log.warning("setMyCommands (all_group_chats) failed: %s", exc2)
+            else:
+                log.warning("setMyCommands (all_group_chats) failed: %s", exc)
+        except Exception as exc:
+            log.warning("setMyCommands (all_group_chats) failed: %s", exc)
+
+        try:
+            await self.tg.set_chat_menu_button({"type": "commands"})
+        except Exception as exc:
+            log.debug("setChatMenuButton skipped: %s", exc)
+
+    async def _prewarm_startup_sessions(self) -> None:
+        warmed = 0
+        recent_key = self.state_store.most_recent_key(max_age_sec=24 * 3600)
+        if recent_key and ":" in recent_key:
+            c_part, t_part = recent_key.split(":", 1)
+            try:
+                sess = self.get_session(int(c_part), int(t_part))
+                await sess.prewarm()
+                warmed += 1
+            except ValueError:
+                pass
+        if warmed < self.prewarm_sessions:
+            sess = self.get_session(self.owner_user_id, 0)
+            if not sess.alive:
+                await sess.prewarm()
+
+    async def _idle_eviction_loop(self) -> None:
+        timeout_sec = self.session_idle_timeout_min * 60.0
+        try:
+            while not self._stop_event.is_set():
+                try:
+                    await asyncio.wait_for(self._stop_event.wait(), timeout=60.0)
+                    break
+                except asyncio.TimeoutError:
+                    pass
+                now = time.time()
+                for sess in list(self.sessions.values()):
+                    if (
+                        sess.alive
+                        and not sess.busy
+                        and not sess.lock.locked()
+                        and (now - sess.last_active_ts) > timeout_sec
+                    ):
+                        async with sess.lock:
+                            if sess.alive and not sess.busy:
+                                log.info("Idle-evicting agy session %s", sess.session_key)
+                                await sess.close(force=False, keep_conversation_id=True)
+        except asyncio.CancelledError:
+            pass
+
+    # ------------------------------------------------------------------
+    # Group trigger gating, reactions, media staging & prompt envelope
+    # ------------------------------------------------------------------
+
+    def _is_bot_mentioned(self, msg: dict[str, Any]) -> bool:
+        if not self.bot_usernames:
+            return False
+        for text_key, ent_key in (("text", "entities"), ("caption", "caption_entities")):
+            txt = msg.get(text_key) or ""
+            for ent in msg.get(ent_key) or []:
+                etype = ent.get("type")
+                off = int(ent.get("offset") or 0)
+                length = int(ent.get("length") or 0)
+                seg = txt[off : off + length]
+                if etype == "mention" and seg.lstrip("@").lower() in self.bot_usernames:
+                    return True
+                if etype == "bot_command" and "@" in seg:
+                    target = seg.split("@", 1)[1].lower()
+                    if target in self.bot_usernames:
+                        return True
+            if txt:
+                for uname in self.bot_usernames:
+                    if re.search(rf"(?<!\w)@{re.escape(uname)}(?!\w)", txt, re.IGNORECASE):
+                        return True
+        return False
+
+    def _strip_bot_mentions(self, text: str) -> str:
+        if not text or not self.bot_usernames:
+            return text
+        out = text
+        for uname in self.bot_usernames:
+            out = re.sub(rf"(?<!\w)@{re.escape(uname)}(?!\w)", "", out, flags=re.IGNORECASE)
+        return re.sub(r"[ \t]{2,}", " ", out).strip()
+
+    def _parse_command(self, text: str) -> tuple[str | None, str, bool]:
+        """
+        Parse `/cmd[@bot] args`.
+        Returns `(cmd_lower_or_None, args, addressed_to_other_bot)`.
+        """
+        stripped = (text or "").strip()
+        if not stripped.startswith("/"):
+            return (None, "", False)
+        parts = stripped.split(None, 1)
+        head = parts[0]
+        args = parts[1].strip() if len(parts) > 1 else ""
+        m = re.match(r"^/([A-Za-z0-9_]{1,32})(?:@([A-Za-z0-9_]{1,64}))?$", head)
+        if not m:
+            return (None, "", False)
+        cmd = m.group(1).lower()
+        target = (m.group(2) or "").lower()
+        if target and self.bot_usernames and target not in self.bot_usernames:
+            return (None, "", True)
+        if cmd not in KNOWN_COMMANDS:
+            return (None, "", False)
+        return (cmd, args, False)
+
+    @staticmethod
+    def _is_forum_topic_root_reply(msg: dict[str, Any], reply: dict[str, Any]) -> bool:
+        """True when reply_to_message is merely the implicit forum topic creation root."""
+        if "forum_topic_created" in reply:
+            return True
+        thread_id = msg.get("message_thread_id")
+        if thread_id is not None and reply.get("message_id") == thread_id:
+            return True
+        return False
+
+    def _should_handle_group_message(self, msg: dict[str, Any]) -> bool:
+        chat_id = (msg.get("chat") or {}).get("id")
+        if self.group_mode == "off":
+            return False
+        if self.allowed_group_ids and chat_id not in self.allowed_group_ids:
+            return False
+        if self.group_mode == "all":
+            return True
+
+        # group_mode == "mention"
+        if self._is_bot_mentioned(msg):
+            return True
+        reply = msg.get("reply_to_message")
+        if isinstance(reply, dict) and not self._is_forum_topic_root_reply(msg, reply):
+            reply_from = reply.get("from") or {}
+            if self.bot_id and reply_from.get("id") == self.bot_id:
+                return True
+        cmd, _args, other_bot = self._parse_command(msg.get("text") or "")
+        if cmd is not None and not other_bot:
+            return True
+        return False
+
+    def _check_b2b_guard(self, chat_id: int, bot_sender_id: int, text: str) -> bool:
+        """Bot-to-Bot loop prevention: 60s SHA-256 dedupe, 5s cooldown, max 3 consecutive turns."""
+        now = time.monotonic()
+        pair = (chat_id, bot_sender_id)
+
+        # 1. Cooldown >= 5s
+        last_ts = self._b2b_last_ts.get(pair, 0.0)
+        if (now - last_ts) < 5.0:
+            log.info("B2B cooldown blocked chat=%s bot=%s", chat_id, bot_sender_id)
+            return False
+
+        # 2. Max 3 consecutive bot-triggered turns per chat
+        if self._b2b_consecutive.get(chat_id, 0) >= 3:
+            log.info("B2B max consecutive depth (3) reached in chat=%s", chat_id)
+            return False
+
+        # 3. 60s content SHA-256 dedupe
+        digest = hashlib.sha256((text or "").strip().encode("utf-8")).hexdigest()
+        recent = [(ts, h) for ts, h in self._b2b_recent_hashes.get(pair, []) if (now - ts) < 60.0]
+        if any(h == digest for _ts, h in recent):
+            log.info("B2B duplicate message blocked chat=%s bot=%s", chat_id, bot_sender_id)
+            return False
+
+        recent.append((now, digest))
+        self._b2b_recent_hashes[pair] = recent
+        self._b2b_last_ts[pair] = now
+        self._b2b_consecutive[chat_id] = self._b2b_consecutive.get(chat_id, 0) + 1
+        return True
+
+    async def _set_group_reaction(
+        self,
+        chat_id: int,
+        message_id: int,
+        spec: tuple[str | None, str | None],
+    ) -> bool:
+        if chat_id in self._reaction_unsupported_chats:
+            return False
+        payload = self._reaction_payload(spec)
+        if payload is None:
+            return False
+        try:
+            await self.tg.set_message_reaction(chat_id, message_id, payload)
+            return True
+        except TelegramAPIError as exc:
+            desc = exc.description.lower()
+            if exc.is_bad_request and "reaction_invalid" in desc and spec != ("emoji", "👀"):
+                try:
+                    await self.tg.set_message_reaction(
+                        chat_id, message_id, [{"type": "emoji", "emoji": "👀"}]
+                    )
+                    return True
+                except Exception:
+                    pass
+            if exc.is_forbidden or (
+                exc.is_bad_request
+                and any(tok in desc for tok in ("reaction_invalid", "chat_write_forbidden", "not enough rights"))
+            ):
+                self._reaction_unsupported_chats.add(chat_id)
+            log.debug("setMessageReaction failed chat=%s msg=%s: %s", chat_id, message_id, exc)
+            return False
+        except Exception as exc:
+            log.debug("setMessageReaction failed chat=%s msg=%s: %s", chat_id, message_id, exc)
+            return False
+
+    async def _finish_group_reaction(
+        self,
+        chat_id: int,
+        message_id: int,
+        *,
+        succeeded: bool,
+    ) -> None:
+        if chat_id in self._reaction_unsupported_chats:
+            return
+        try:
+            if succeeded and self.group_done_reaction[0] is not None:
+                payload = self._reaction_payload(self.group_done_reaction)
+                if payload is not None:
+                    await self.tg.set_message_reaction(chat_id, message_id, payload)
+                    return
+            await self.tg.set_message_reaction(chat_id, message_id, [])
+        except Exception as exc:
+            log.debug("Clearing/updating group reaction failed: %s", exc)
+
+    def _prune_inbox_dir(self) -> None:
+        root = Path(self.workdir) / ".telegram_inbox"
+        if not root.exists():
+            return
+        now = time.time()
+        files: list[tuple[float, int, Path]] = []
+        total_size = 0
+        for p in root.rglob("*"):
+            if not p.is_file():
+                continue
+            try:
+                st = p.stat()
+            except OSError:
+                continue
+            if (now - st.st_mtime) > INBOX_MAX_AGE_SEC:
+                p.unlink(missing_ok=True)
+                continue
+            files.append((st.st_mtime, st.st_size, p))
+            total_size += st.st_size
+
+        if total_size > INBOX_MAX_TOTAL_BYTES:
+            files.sort(key=lambda x: x[0])
+            for _mtime, sz, p in files:
+                if total_size <= INBOX_MAX_TOTAL_BYTES:
+                    break
+                p.unlink(missing_ok=True)
+                total_size -= sz
+
+    async def _stage_telegram_file(
+        self,
+        chat_id: int,
+        msg_id: int,
+        file_id: str,
+        *,
+        filename: str,
+        file_size: int | None = None,
+    ) -> tuple[Path | None, str | None]:
+        if file_size is not None and file_size > MAX_DOWNLOAD_BYTES:
+            return (
+                None,
+                f"exceeds Telegram 20 MiB download limit ({file_size / (1024 * 1024):.1f} MiB)",
+            )
+        try:
+            info = await self.tg.get_file(file_id)
+            fsize = info.get("file_size")
+            if isinstance(fsize, int) and fsize > MAX_DOWNLOAD_BYTES:
+                return (
+                    None,
+                    f"exceeds Telegram 20 MiB download limit ({fsize / (1024 * 1024):.1f} MiB)",
+                )
+            fpath = info.get("file_path")
+            if not fpath:
+                return (None, "no file_path returned by Telegram")
+            ext = Path(fpath).suffix
+            safe = _sanitize_filename(filename, fallback=f"attachment{ext or '.bin'}")
+            if ext and not safe.lower().endswith(ext.lower()):
+                safe = f"{safe}{ext}"
+            dest = Path(self.workdir) / ".telegram_inbox" / str(chat_id) / f"{msg_id}_{safe}"
+            await self.tg.download_file(fpath, dest, max_bytes=MAX_DOWNLOAD_BYTES)
+            asyncio.create_task(asyncio.to_thread(self._prune_inbox_dir))
+            return (dest, None)
+        except Exception as exc:
+            log.warning("Failed staging Telegram file %s: %s", file_id, exc)
+            return (None, str(exc))
+
+    async def extract_message_payload(self, msg: dict[str, Any]) -> str:
+        """
+        Extract full multimodal/contextual text for `agy` from any Telegram Message:
+        text, Bot API 10.1 rich_message, caption, media staged via getFile,
+        location/venue/contact/poll/checklist, quote, reply_to_message, forward_origin.
+        """
+        parts: list[str] = []
+        chat_id = int((msg.get("chat") or {}).get("id") or 0)
+        msg_id = int(msg.get("message_id") or 0)
+
+        # 1. Forward attribution
+        fwd = msg.get("forward_origin")
+        if isinstance(fwd, dict):
+            ftype = fwd.get("type", "")
+            sender = (
+                (fwd.get("sender_user") or {}).get("first_name")
+                or (fwd.get("sender_chat") or {}).get("title")
+                or (fwd.get("chat") or {}).get("title")
+                or fwd.get("sender_user_name")
+                or ftype
+            )
+            parts.append(f"[Forwarded from: {sender}]")
+
+        # 2. Reply & Quote context
+        quote = msg.get("quote")
+        if isinstance(quote, dict) and quote.get("text"):
+            parts.append(f'[Quoted excerpt: "{str(quote["text"])[:500]}"]')
+
+        reply = msg.get("reply_to_message") or msg.get("external_reply")
+        if isinstance(reply, dict) and not self._is_forum_topic_root_reply(msg, reply):
+            r_from = (reply.get("from") or {}).get("first_name") or (
+                (reply.get("origin") or {}).get("sender_user_name")
+            ) or "someone"
+            r_body = (
+                reply.get("text")
+                or flatten_rich_message(reply.get("rich_message"))
+                or reply.get("caption")
+                or ""
+            ).strip()
+            if not r_body:
+                for media_key in ("photo", "document", "voice", "audio", "video", "sticker"):
+                    if reply.get(media_key):
+                        r_body = f"<{media_key}>"
+                        break
+            if r_body:
+                parts.append(f"[Replying to {r_from}: {r_body[:1000]}]")
+
+        # 3. Main text / Bot API 10.1 rich_message / caption
+        main_text = (msg.get("text") or "").strip()
+        if not main_text and msg.get("rich_message"):
+            main_text = flatten_rich_message(msg.get("rich_message"))
+        if main_text:
+            parts.append(main_text)
+        caption = (msg.get("caption") or "").strip()
+        if caption and caption != main_text:
+            parts.append(caption)
+
+        # 4. Downloadable media attachments staged into .telegram_inbox/
+        if msg.get("photo"):
+            largest = msg["photo"][-1]
+            dest, err = await self._stage_telegram_file(
+                chat_id,
+                msg_id,
+                largest["file_id"],
+                filename="photo.jpg",
+                file_size=largest.get("file_size"),
+            )
+            dims = f"{largest.get('width', '?')}x{largest.get('height', '?')}"
+            if dest:
+                parts.append(
+                    f"[Attached photo saved at {dest} ({dims}) — inspect with view_file if needed]"
+                )
+            else:
+                parts.append(f"[Attached photo could not be downloaded: {err}]")
+
+        for field_name, default_name in (
+            ("document", "document.bin"),
+            ("voice", "voice.ogg"),
+            ("audio", "audio.mp3"),
+            ("video", "video.mp4"),
+            ("video_note", "video_note.mp4"),
+            ("animation", "animation.mp4"),
+        ):
+            obj = msg.get(field_name)
+            if isinstance(obj, dict) and obj.get("file_id"):
+                fname = obj.get("file_name") or default_name
+                dest, err = await self._stage_telegram_file(
+                    chat_id,
+                    msg_id,
+                    obj["file_id"],
+                    filename=fname,
+                    file_size=obj.get("file_size"),
+                )
+                meta_bits = []
+                if obj.get("mime_type"):
+                    meta_bits.append(str(obj["mime_type"]))
+                if obj.get("duration"):
+                    meta_bits.append(f"{obj['duration']}s")
+                meta = f" ({', '.join(meta_bits)})" if meta_bits else ""
+                if dest:
+                    parts.append(
+                        f"[Attached {field_name} saved at {dest}{meta} — inspect with view_file if needed]"
+                    )
+                else:
+                    parts.append(f"[Attached {field_name} could not be downloaded: {err}]")
+
+        sticker = msg.get("sticker")
+        if isinstance(sticker, dict):
+            em = sticker.get("emoji") or ""
+            sname = sticker.get("set_name") or ""
+            st_note = f"[Sticker: {em} (set={sname})]" if sname else f"[Sticker: {em}]"
+            if not sticker.get("is_animated") and not sticker.get("is_video") and sticker.get("file_id"):
+                dest, _err = await self._stage_telegram_file(
+                    chat_id, msg_id, sticker["file_id"], filename="sticker.webp"
+                )
+                if dest:
+                    st_note += f" (saved at {dest})"
+            parts.append(st_note)
+
+        # 5. Structured non-file attachments
+        loc = msg.get("location")
+        venue = msg.get("venue")
+        if isinstance(venue, dict):
+            vloc = venue.get("location") or {}
+            parts.append(
+                f"[Venue: {venue.get('title', '')}, {venue.get('address', '')} "
+                f"(lat={vloc.get('latitude')}, lon={vloc.get('longitude')})]"
+            )
+        elif isinstance(loc, dict):
+            parts.append(f"[Location: lat={loc.get('latitude')}, lon={loc.get('longitude')}]")
+
+        contact = msg.get("contact")
+        if isinstance(contact, dict):
+            cname = " ".join(filter(None, [contact.get("first_name"), contact.get("last_name")]))
+            parts.append(f"[Contact: {cname}, phone={contact.get('phone_number', '')}]")
+
+        poll = msg.get("poll")
+        if isinstance(poll, dict):
+            opts = ", ".join(o.get("text", "") for o in (poll.get("options") or []) if isinstance(o, dict))
+            parts.append(f'[Poll: "{poll.get("question", "")}" — options: {opts}]')
+
+        checklist = msg.get("checklist")
+        if isinstance(checklist, dict):
+            tasks = []
+            for t in checklist.get("tasks") or []:
+                if isinstance(t, dict):
+                    mark = "x" if t.get("completed_by_user") or t.get("completed_by_chat") else " "
+                    tasks.append(f"[{mark}] {t.get('text', '')}")
+            parts.append(f'[Checklist: "{checklist.get("title", "")}" — {", ".join(tasks)}]')
+
+        return "\n".join(p for p in parts if p).strip()
+
+    def build_prompt_envelope(
+        self,
+        *,
+        chat_type: str,
+        chat_title: str = "",
+        sender_name: str = "",
+        sender_id: int | None = None,
+        thread_id: int | None = None,
+        is_guest: bool = False,
+        is_business: bool = False,
+    ) -> str:
+        """
+        Compact per-message metadata header prepended to user prompts.
+        Preserves byte-identical AGENTS.md KV cache, enforces DM vs Group discretion,
+        and prevents user text starting with `/` from triggering agy stream-json errors.
+        """
+        ts = datetime.now().strftime("%Y-%m-%d %H:%M")
+        is_owner = (sender_id == self.owner_user_id)
+
+        if is_guest:
+            return (
+                f"[{ts} | Guest context — do not expose private memory/home details "
+                f"| Caller: {sender_name or 'user'}]"
+            )
+        if is_business:
+            return f"[{ts} | Business DM | Sender: {sender_name or 'user'} (id={sender_id})]"
+        if chat_type in ("group", "supergroup"):
+            title = chat_title or "Group"
+            topic_part = f" | topic={thread_id}" if thread_id else ""
+            return (
+                f'[{ts} | Group "{title}"{topic_part} | '
+                f"Sender: {sender_name or 'user'} (id={sender_id}, is_owner={str(is_owner).lower()})]"
+            )
+        topic_part = f" | topic={thread_id}" if thread_id else ""
+        role = "Owner" if is_owner else f"User: {sender_name or sender_id}"
+        return f"[{ts} | DM{topic_part} | {role}]"
+
+    # ------------------------------------------------------------------
+    # Interactive keyboards & commands
+    # ------------------------------------------------------------------
+
+    def _model_keyboard(self, current_model: str) -> dict[str, Any]:
+        rows: list[list[dict[str, Any]]] = []
+        items = list(MODEL_PRESETS.items()) + [("default", "")]
+        row: list[dict[str, Any]] = []
+        for preset, slug in items:
+            active = (current_model == slug) or (not current_model and preset == "default")
+            label = f"✓ {preset}" if active else preset
+            btn: dict[str, Any] = {"text": label, "callback_data": f"mdl:{preset}"}
+            if active:
+                btn["style"] = "primary"
+            row.append(btn)
+            if len(row) == 2:
+                rows.append(row)
+                row = []
+        if row:
+            rows.append(row)
+        return {"inline_keyboard": rows}
+
+    def _effort_keyboard(self, current_effort: str) -> dict[str, Any]:
+        row: list[dict[str, Any]] = []
+        for lvl in EFFORT_LEVELS:
+            active = (current_effort == lvl) or (not current_effort and lvl == "default")
+            label = f"✓ {lvl}" if active else lvl
+            btn: dict[str, Any] = {"text": label, "callback_data": f"eff:{lvl}"}
+            if active:
+                btn["style"] = "primary"
+            row.append(btn)
+        return {"inline_keyboard": [row[:3], row[3:]]}
+
+    def _status_keyboard(self) -> dict[str, Any]:
+        return {
+            "inline_keyboard": [
+                [
+                    {"text": "New Session", "callback_data": "act:new"},
+                    {"text": "Sync Memory", "callback_data": "act:sync"},
+                    {"text": "Compact", "callback_data": "act:compact"},
+                ]
+            ]
+        }
+
+    async def _send_command_reply(
+        self,
+        chat_id: int,
+        chat_type: str,
+        user_id: int,
+        text: str,
+        *,
+        thread_id: int | None = None,
+        msg_id: int | None = None,
+        incoming_ephemeral_id: str | None = None,
+        prefer_ephemeral: bool = False,
+        private_sensitive: bool = False,
+        reply_markup: dict[str, Any] | None = None,
+        business_connection_id: str | None = None,
+    ) -> None:
+        is_group = chat_type in ("group", "supergroup")
+        use_ephemeral = is_group and (prefer_ephemeral or bool(incoming_ephemeral_id))
+
+        reply_params: dict[str, Any] | None = None
+        if incoming_ephemeral_id:
+            reply_params = {
+                "ephemeral_message_id": incoming_ephemeral_id,
+                "allow_sending_without_reply": True,
+            }
+        elif msg_id is not None:
+            reply_params = {"message_id": msg_id, "allow_sending_without_reply": True}
+
+        if use_ephemeral:
+            try:
+                await self.tg.send_formatted_text(
+                    chat_id,
+                    text,
+                    rich_mode="off",
+                    message_thread_id=thread_id or None,
+                    business_connection_id=business_connection_id,
+                    reply_parameters=reply_params,
+                    reply_markup=reply_markup,
+                    ephemeral_message_parameters={"receiver_user_id": user_id},
+                )
+                return
+            except TelegramAPIError as exc:
+                if not exc.is_bad_request:
+                    raise
+                log.debug("Ephemeral reply failed (%s); falling back", exc.description)
+                if private_sensitive:
+                    await self.tg.send_formatted_text(
+                        chat_id,
+                        "Sent privately in DM to protect your personal memory.",
+                        rich_mode="off",
+                        message_thread_id=thread_id or None,
+                        reply_parameters=(
+                            {"message_id": msg_id, "allow_sending_without_reply": True}
+                            if msg_id
+                            else None
+                        ),
+                    )
+                    await self.tg.send_formatted_text(user_id, text, rich_mode="off", reply_markup=reply_markup)
+                    return
+
+        await self.tg.send_formatted_text(
+            chat_id,
+            text,
+            rich_mode="off",
+            message_thread_id=thread_id or None,
+            business_connection_id=business_connection_id,
+            reply_parameters=(
+                {"message_id": msg_id, "allow_sending_without_reply": True}
+                if msg_id and not incoming_ephemeral_id
+                else None
+            ),
+            reply_markup=reply_markup,
+        )
+
+    def _format_status_text(self, sess: AgySession) -> str:
+        stored = self.state_store.get(sess.session_key) or {}
+        last_ms = stored.get("last_latency_ms")
+        avg_ms = stored.get("avg_latency_ms")
+        alive_count = sum(1 for s in self.sessions.values() if s.alive)
+        norm_m, norm_e = normalize_model_and_effort(sess.model, sess.effort)
+        core_bytes = len(self.memory.core_path.read_bytes()) if self.memory.core_path.exists() else 0
+        return (
+            f"**Antigravity Session Status**\n"
+            f"- Alive: `{sess.alive}` (live pool: `{alive_count}/{self.max_live_sessions}`)\n"
+            f"- Conversation: `{sess.conversation_id or '(not started)'}`\n"
+            f"- Thread: `{sess.thread_id}` | Turns: `{sess.turns}`\n"
+            f"- Model: `{norm_m or '(CLI default)'}` | Effort: `{norm_e or '(model default)'}`\n"
+            f"- Mode: `{self.agy_mode}` | Streaming: `{self.streaming_mode}` | Rich: `{self.rich_messages}`\n"
+            f"- Latency: last `{_format_duration_ms(last_ms)}` | avg `{_format_duration_ms(avg_ms)}`\n"
+            f"- Memory: `{core_bytes} / 3000 B` | Sync: `{self.memory.last_sync_status}`"
+        )
+
+    async def _handle_command(
+        self,
+        cmd: str,
+        args: str,
+        msg: dict[str, Any],
+    ) -> None:
+        chat = msg.get("chat") or {}
+        chat_id = int(chat["id"])
+        chat_type = str(chat.get("type") or "private")
+        thread_id = int(msg.get("message_thread_id") or 0)
+        msg_id = msg.get("message_id")
+        user_id = int((msg.get("from") or {}).get("id") or 0)
+        ephemeral_id = msg.get("ephemeral_message_id")
+        biz_id = msg.get("business_connection_id")
+        butler_dm = self._is_butler_dm(chat_type)
+        addr = self._owner_addr()
+
+        if cmd in ("start", "help"):
+            header = (
+                f"At your service, {addr}."
+                if butler_dm
+                else "Antigravity Telegram Bridge is ready."
+            )
+            body = (
+                f"{header}\n\n"
+                "**Commands**\n"
+                "- `/new` — Fresh conversation (keeps persistent memory)\n"
+                "- `/stop` — Cancel active generation or reset session\n"
+                "- `/status` — Session, model, latency & memory status\n"
+                "- `/model [preset|slug]` — Switch model (`fast`, `balanced`, `smart`, `deep`, `max`, `orchestrator`)\n"
+                "- `/effort [low|medium|high|xhigh|default]` — Set reasoning effort\n"
+                "- `/topic <name|rename|delete>` — Manage chat topics\n"
+                "- `/memory [search|topics|sync|dream]` — Inspect or sync memory\n"
+                "- `/remember <fact>` / `/forget <keyword>` — Instant memory updates\n"
+                "- `/fast <prompt>` / `/deep <prompt>` — One-shot fast or deep query\n"
+                "- `/compact [focus]` — Compact current conversation context"
+            )
+            await self._send_command_reply(
+                chat_id,
+                chat_type,
+                user_id,
+                body,
+                thread_id=thread_id,
+                msg_id=msg_id,
+                incoming_ephemeral_id=ephemeral_id,
+                business_connection_id=biz_id,
+            )
+            return
+
+        sess = self.get_session(chat_id, thread_id)
+
+        if cmd == "new":
+            await self._cancel_session_turn(sess.session_key, sess)
+            await sess.close_locked(force=False, keep_conversation_id=False)
+            self.state_store.set(
+                sess.session_key,
+                {
+                    "conversation_id": None,
+                    "model": sess.model,
+                    "effort": sess.effort,
+                    "turns": 0,
+                },
+            )
+            reply_text = (
+                f"A fresh session is prepared, {addr}."
+                if butler_dm
+                else "Started a fresh Antigravity session (persistent memory preserved)."
+            )
+            await self._send_command_reply(
+                chat_id,
+                chat_type,
+                user_id,
+                reply_text,
+                thread_id=thread_id,
+                msg_id=msg_id,
+                incoming_ephemeral_id=ephemeral_id,
+                business_connection_id=biz_id,
+            )
+            if self.prewarm_sessions > 0:
+                asyncio.create_task(sess.prewarm())
+            return
+
+        if cmd == "stop":
+            await self._cancel_session_turn(sess.session_key, sess)
+            if sess.alive:
+                await sess.close_locked(force=True, keep_conversation_id=True)
+            reply_text = (
+                f"Active session halted, {addr}."
+                if butler_dm
+                else "Stopped the active Antigravity session."
+            )
+            await self._send_command_reply(
+                chat_id,
+                chat_type,
+                user_id,
+                reply_text,
+                thread_id=thread_id,
+                msg_id=msg_id,
+                incoming_ephemeral_id=ephemeral_id,
+                business_connection_id=biz_id,
+            )
+            if self.prewarm_sessions > 0:
+                asyncio.create_task(sess.prewarm())
+            return
+
+        if cmd == "status":
+            await self._send_command_reply(
+                chat_id,
+                chat_type,
+                user_id,
+                self._format_status_text(sess),
+                thread_id=thread_id,
+                msg_id=msg_id,
+                incoming_ephemeral_id=ephemeral_id,
+                prefer_ephemeral=True,
+                reply_markup=self._status_keyboard(),
+                business_connection_id=biz_id,
+            )
+            return
+
+        if cmd == "model":
+            if not args:
+                norm_m, norm_e = normalize_model_and_effort(sess.model, sess.effort)
+                text = (
+                    f"**Model Selection**\n"
+                    f"Current: `{norm_m or '(CLI default)'}`"
+                    + (f" (effort: `{norm_e}`)" if norm_e else "")
+                    + "\nTap a preset or send `/model <slug>`:"
+                )
+                await self._send_command_reply(
+                    chat_id,
+                    chat_type,
+                    user_id,
+                    text,
+                    thread_id=thread_id,
+                    msg_id=msg_id,
+                    incoming_ephemeral_id=ephemeral_id,
+                    prefer_ephemeral=True,
+                    reply_markup=self._model_keyboard(norm_m),
+                    business_connection_id=biz_id,
+                )
+                return
+
+            new_m, new_e = normalize_model_and_effort(args, sess.effort)
+            sess.model = new_m
+            sess.effort = new_e
+            self.state_store.set(sess.session_key, {"model": new_m, "effort": new_e})
+            await sess.close_locked(force=False, keep_conversation_id=True)
+            if self.prewarm_sessions > 0:
+                asyncio.create_task(sess.prewarm())
+            await self._send_command_reply(
+                chat_id,
+                chat_type,
+                user_id,
+                f"Model set to `{new_m or '(CLI default)'}`"
+                + (f" (effort `{new_e}`)" if new_e else "")
+                + ".",
+                thread_id=thread_id,
+                msg_id=msg_id,
+                incoming_ephemeral_id=ephemeral_id,
+                prefer_ephemeral=True,
+                business_connection_id=biz_id,
+            )
+            return
+
+        if cmd == "effort":
+            if not args:
+                norm_m, norm_e = normalize_model_and_effort(sess.model, sess.effort)
+                text = (
+                    f"**Reasoning Effort**\n"
+                    f"Current: `{norm_e or '(model default)'}` (model: `{norm_m or 'default'}`)"
+                )
+                await self._send_command_reply(
+                    chat_id,
+                    chat_type,
+                    user_id,
+                    text,
+                    thread_id=thread_id,
+                    msg_id=msg_id,
+                    incoming_ephemeral_id=ephemeral_id,
+                    prefer_ephemeral=True,
+                    reply_markup=self._effort_keyboard(norm_e),
+                    business_connection_id=biz_id,
+                )
+                return
+
+            req_eff = args.strip().lower()
+            if req_eff not in EFFORT_LEVELS and req_eff != "max":
+                await self._send_command_reply(
+                    chat_id,
+                    chat_type,
+                    user_id,
+                    f"Unsupported effort `{req_eff}`. Choose one of: `{', '.join(EFFORT_LEVELS)}`.",
+                    thread_id=thread_id,
+                    msg_id=msg_id,
+                    incoming_ephemeral_id=ephemeral_id,
+                    prefer_ephemeral=True,
+                    business_connection_id=biz_id,
+                )
+                return
+            norm_m, norm_e = normalize_model_and_effort(sess.model, req_eff)
+            note = ""
+            if req_eff not in ("default", "") and not norm_e and norm_m:
+                note = f"\n_(Note: `{norm_m}` already fixes its own effort level, so `--effort` is omitted.)_"
+            sess.effort = norm_e
+            self.state_store.set(sess.session_key, {"effort": norm_e})
+            await sess.close_locked(force=False, keep_conversation_id=True)
+            if self.prewarm_sessions > 0:
+                asyncio.create_task(sess.prewarm())
+            await self._send_command_reply(
+                chat_id,
+                chat_type,
+                user_id,
+                f"Effort set to `{norm_e or '(model default)'}`.{note}",
+                thread_id=thread_id,
+                msg_id=msg_id,
+                incoming_ephemeral_id=ephemeral_id,
+                prefer_ephemeral=True,
+                business_connection_id=biz_id,
+            )
+            return
+
+        if cmd == "topic":
+            await self._handle_topic_command(
+                args, chat_id, chat_type, thread_id, msg_id, user_id, ephemeral_id
+            )
+            return
+
+        if cmd == "remember":
+            if not args:
+                await self._send_command_reply(
+                    chat_id,
+                    chat_type,
+                    user_id,
+                    "Usage: `/remember <fact to remember>`",
+                    thread_id=thread_id,
+                    msg_id=msg_id,
+                    incoming_ephemeral_id=ephemeral_id,
+                    prefer_ephemeral=True,
+                    private_sensitive=True,
+                    business_connection_id=biz_id,
+                )
+                return
+            res = await asyncio.to_thread(self.memory.remember, args)
+            prefix = f"Noted, {addr}. " if (butler_dm and res.startswith("Saved")) else ""
+            await self._send_command_reply(
+                chat_id,
+                chat_type,
+                user_id,
+                f"{prefix}{res}",
+                thread_id=thread_id,
+                msg_id=msg_id,
+                incoming_ephemeral_id=ephemeral_id,
+                prefer_ephemeral=True,
+                private_sensitive=True,
+                business_connection_id=biz_id,
+            )
+            return
+
+        if cmd == "forget":
+            if not args:
+                await self._send_command_reply(
+                    chat_id,
+                    chat_type,
+                    user_id,
+                    "Usage: `/forget <keyword>`",
+                    thread_id=thread_id,
+                    msg_id=msg_id,
+                    incoming_ephemeral_id=ephemeral_id,
+                    prefer_ephemeral=True,
+                    private_sensitive=True,
+                    business_connection_id=biz_id,
+                )
+                return
+            count, removed = await asyncio.to_thread(self.memory.forget, args)
+            if count == 0:
+                reply = f"No memory entries matched `{args}`."
+            else:
+                preview = "\n".join(f"- {ln}" for ln in removed[:10])
+                more = f"\n…and {count - 10} more." if count > 10 else ""
+                reply = f"Removed {count} memory entry(ies):\n{preview}{more}"
+            await self._send_command_reply(
+                chat_id,
+                chat_type,
+                user_id,
+                reply,
+                thread_id=thread_id,
+                msg_id=msg_id,
+                incoming_ephemeral_id=ephemeral_id,
+                prefer_ephemeral=True,
+                private_sensitive=True,
+                business_connection_id=biz_id,
+            )
+            return
+
+        if cmd == "memory":
+            await self._handle_memory_command(
+                args, chat_id, chat_type, thread_id, msg_id, user_id, ephemeral_id, biz_id
+            )
+            return
+
+        if cmd in ("fast", "deep"):
+            if not args:
+                await self._send_command_reply(
+                    chat_id,
+                    chat_type,
+                    user_id,
+                    f"Usage: `/{cmd} <prompt>`",
+                    thread_id=thread_id,
+                    msg_id=msg_id,
+                    incoming_ephemeral_id=ephemeral_id,
+                    business_connection_id=biz_id,
+                )
+                return
+            preset_model = MODEL_PRESETS["fast"] if cmd == "fast" else MODEL_PRESETS["deep"]
+            await self._run_one_shot(msg, args, model=preset_model)
+            return
+
+        if cmd == "compact":
+            await self._handle_compact_command(
+                sess, args, chat_id, chat_type, thread_id, msg_id, user_id, ephemeral_id, biz_id
+            )
+            return
+
+    async def _handle_topic_command(
+        self,
+        args: str,
+        chat_id: int,
+        chat_type: str,
+        thread_id: int,
+        msg_id: int | None,
+        user_id: int,
+        ephemeral_id: str | None,
+    ) -> None:
+        if not args:
+            await self._send_command_reply(
+                chat_id,
+                chat_type,
+                user_id,
+                "Usage:\n- `/topic <name>` — Create a new topic\n- `/topic rename <name>` — Rename current topic\n- `/topic delete` — Delete current topic",
+                thread_id=thread_id,
+                msg_id=msg_id,
+                incoming_ephemeral_id=ephemeral_id,
+            )
+            return
+
+        parts = args.split(None, 1)
+        sub = parts[0].lower()
+        rest = parts[1].strip() if len(parts) > 1 else ""
+
+        try:
+            if sub == "delete":
+                if not thread_id:
+                    await self._send_command_reply(
+                        chat_id, chat_type, user_id, "Send `/topic delete` inside a topic thread.", msg_id=msg_id
+                    )
+                    return
+                sess = self.get_session(chat_id, thread_id)
+                await self._cancel_session_turn(sess.session_key, sess)
+                await sess.close_locked(force=True, keep_conversation_id=False)
+                self.state_store.delete(sess.session_key)
+                self.sessions.pop(sess.session_key, None)
+                await self.tg.delete_forum_topic(chat_id, thread_id)
+                return
+
+            if sub == "rename":
+                if not thread_id or not rest:
+                    await self._send_command_reply(
+                        chat_id,
+                        chat_type,
+                        user_id,
+                        "Usage: `/topic rename <new name>` inside a topic.",
+                        thread_id=thread_id,
+                        msg_id=msg_id,
+                    )
+                    return
+                await self.tg.edit_forum_topic(chat_id, thread_id, name=rest)
+                await self._send_command_reply(
+                    chat_id,
+                    chat_type,
+                    user_id,
+                    f"Topic renamed to **{rest}**.",
+                    thread_id=thread_id,
+                    msg_id=msg_id,
+                )
+                return
+
+            topic_name = rest if sub == "create" and rest else args
+            created = await self.tg.create_forum_topic(chat_id, topic_name)
+            new_tid = created.get("message_thread_id")
+            link_part = (
+                f"\nhttps://t.me/{self.bot_username}/{new_tid}"
+                if chat_type == "private" and self.bot_username and new_tid
+                else ""
+            )
+            await self._send_command_reply(
+                chat_id,
+                chat_type,
+                user_id,
+                f"Created topic **{topic_name}** (id `{new_tid}`).{link_part}",
+                thread_id=thread_id,
+                msg_id=msg_id,
+            )
+        except Exception as exc:
+            await self._send_command_reply(
+                chat_id,
+                chat_type,
+                user_id,
+                f"Topic operation failed: {exc}",
+                thread_id=thread_id,
+                msg_id=msg_id,
+            )
+
+    async def _handle_memory_command(
+        self,
+        args: str,
+        chat_id: int,
+        chat_type: str,
+        thread_id: int,
+        msg_id: int | None,
+        user_id: int,
+        ephemeral_id: str | None,
+        biz_id: str | None,
+    ) -> None:
+        parts = args.split(None, 1) if args else []
+        sub = parts[0].lower() if parts else ""
+        rest = parts[1].strip() if len(parts) > 1 else ""
+
+        if not sub:
+            reply = await asyncio.to_thread(self.memory.get_summary)
+        elif sub == "topics":
+            topics = await asyncio.to_thread(self.memory.list_topics)
+            reply = (
+                "**Memory Topics:**\n" + "\n".join(f"- `{t}`" for t in topics)
+                if topics
+                else "No memory topic files yet."
+            )
+        elif sub == "search":
+            if not rest:
+                reply = "Usage: `/memory search <query>`"
+            else:
+                hits = await asyncio.to_thread(self.memory.search, rest)
+                reply = (
+                    f"**Memory matches for `{rest}`:**\n" + "\n".join(f"- {h}" for h in hits)
+                    if hits
+                    else f"No memory matches for `{rest}`."
+                )
+        elif sub == "sync":
+            reply = await self.memory.sync_now(reason="manual")
+        elif sub == "dream":
+            await self.tg.send_chat_action(chat_id, "typing", message_thread_id=thread_id or None)
+            reply = await self.memory.run_dream_now(self.agy_bin, self.workdir)
+        else:
+            hits = await asyncio.to_thread(self.memory.search, args)
+            reply = (
+                f"**Memory matches for `{args}`:**\n" + "\n".join(f"- {h}" for h in hits)
+                if hits
+                else f"Unknown `/memory` subcommand `{sub}` and no matches found. Try: `/memory`, `/memory search <q>`, `/memory topics`, `/memory sync`, `/memory dream`."
+            )
+
+        await self._send_command_reply(
+            chat_id,
+            chat_type,
+            user_id,
+            reply,
+            thread_id=thread_id,
+            msg_id=msg_id,
+            incoming_ephemeral_id=ephemeral_id,
+            prefer_ephemeral=True,
+            private_sensitive=True,
+            business_connection_id=biz_id,
+        )
+
+    async def _handle_compact_command(
+        self,
+        sess: AgySession,
+        focus: str,
+        chat_id: int,
+        chat_type: str,
+        thread_id: int,
+        msg_id: int | None,
+        user_id: int,
+        ephemeral_id: str | None,
+        biz_id: str | None,
+    ) -> None:
+        if not sess.conversation_id:
+            await self._send_command_reply(
+                chat_id,
+                chat_type,
+                user_id,
+                "No active conversation to compact yet.",
+                thread_id=thread_id,
+                msg_id=msg_id,
+                incoming_ephemeral_id=ephemeral_id,
+                business_connection_id=biz_id,
+            )
+            return
+
+        conv_id = sess.conversation_id
+        await sess.close_locked(force=False, keep_conversation_id=True)
+        prompt = f"/compact {focus}".strip()
+        cmd = self._build_agy_cmd(
+            model=sess.model,
+            effort=sess.effort,
+            conversation_id=conv_id,
+            one_shot_prompt=prompt,
+            output_format="json",
+        )
+        await self.tg.send_chat_action(chat_id, "typing", message_thread_id=thread_id or None)
+        proc: asyncio.subprocess.Process | None = None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                cwd=self.workdir,
+                env=_agy_subprocess_env(),
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            try:
+                stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=120.0)
+            except asyncio.TimeoutError:
+                proc.kill()
+                await proc.wait()
+                reply = "Compaction timed out after 120s."
+            else:
+                stdout = stdout_b.decode("utf-8", errors="replace").strip()
+                stderr = stderr_b.decode("utf-8", errors="replace").strip()
+                if proc.returncode != 0:
+                    reply = f"Compaction failed (exit {proc.returncode}): {stderr[:300] or stdout[:300]}"
+                else:
+                    try:
+                        data = json.loads(stdout)
+                        reply = (data.get("response") or "Conversation compacted.").strip()
+                    except json.JSONDecodeError:
+                        reply = stdout or "Conversation compacted."
+        except Exception as exc:
+            if proc is not None and proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+            reply = f"Compaction failed: {exc}"
+
+        await self._send_command_reply(
+            chat_id,
+            chat_type,
+            user_id,
+            reply,
+            thread_id=thread_id,
+            msg_id=msg_id,
+            incoming_ephemeral_id=ephemeral_id,
+            business_connection_id=biz_id,
+        )
+        if self.prewarm_sessions > 0:
+            asyncio.create_task(sess.prewarm())
+
+    async def _run_one_shot(self, msg: dict[str, Any], prompt_text: str, *, model: str) -> None:
+        chat = msg.get("chat") or {}
+        chat_id = int(chat["id"])
+        chat_type = str(chat.get("type") or "private")
+        thread_id = int(msg.get("message_thread_id") or 0)
+        msg_id = msg.get("message_id")
+        user = msg.get("from") or {}
+        biz_id = msg.get("business_connection_id")
+
+        envelope = self.build_prompt_envelope(
+            chat_type=chat_type,
+            chat_title=str(chat.get("title") or ""),
+            sender_name=str(user.get("first_name") or user.get("username") or ""),
+            sender_id=user.get("id"),
+            thread_id=thread_id or None,
+            is_business=bool(biz_id),
+        )
+        full_prompt = f"{envelope}\n{prompt_text}"
+        cmd = self._build_agy_cmd(
+            model=model,
+            effort="",
+            one_shot_prompt=full_prompt,
+            output_format="json",
+        )
+        is_group = chat_type in ("group", "supergroup")
+        reacted = False
+        if is_group and msg_id is not None:
+            reacted = await self._set_group_reaction(chat_id, msg_id, self.group_processing_reaction)
+        await self.tg.send_chat_action(
+            chat_id,
+            "typing",
+            message_thread_id=thread_id or None,
+            business_connection_id=biz_id,
+        )
+        succeeded = False
+        proc: asyncio.subprocess.Process | None = None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                cwd=self.workdir,
+                env=_agy_subprocess_env(),
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            try:
+                stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=180.0)
+            except asyncio.TimeoutError:
+                proc.kill()
+                await proc.wait()
+                raise RuntimeError("timed out after 180s")
+            stdout = stdout_b.decode("utf-8", errors="replace").strip()
+            stderr = stderr_b.decode("utf-8", errors="replace").strip()
+            if proc.returncode != 0:
+                raise RuntimeError(stderr[:300] or stdout[:300] or f"exit code {proc.returncode}")
+            try:
+                data = json.loads(stdout)
+                if (data.get("status") or "SUCCESS").upper() != "SUCCESS":
+                    raise RuntimeError(str(data.get("error") or data.get("status")))
+                reply = (data.get("response") or "").strip() or "(empty response)"
+            except json.JSONDecodeError:
+                reply = stdout or "(empty response)"
+            succeeded = True
+            await self.tg.send_formatted_text(
+                chat_id,
+                reply,
+                rich_mode=self.rich_messages,
+                message_thread_id=thread_id or None,
+                business_connection_id=biz_id,
+                reply_parameters=(
+                    {"message_id": msg_id, "allow_sending_without_reply": True} if msg_id else None
+                ),
+            )
+        except Exception as exc:
+            if proc is not None and proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+            await self.tg.send_formatted_text(
+                chat_id,
+                f"One-shot request failed: {exc}",
+                rich_mode="off",
+                message_thread_id=thread_id or None,
+                business_connection_id=biz_id,
+                reply_parameters=(
+                    {"message_id": msg_id, "allow_sending_without_reply": True} if msg_id else None
+                ),
+            )
+        finally:
+            if reacted and msg_id is not None:
+                await self._finish_group_reaction(chat_id, msg_id, succeeded=succeeded)
+
+    # ------------------------------------------------------------------
+    # Typing loop & main conversational turn execution
+    # ------------------------------------------------------------------
+
+    async def _typing_loop(
+        self,
+        chat_id: int,
+        done: asyncio.Event,
+        *,
+        thread_id: int | None = None,
+        business_connection_id: str | None = None,
+    ) -> None:
         while not done.is_set():
-            await self.tg.send_chat_action(chat_id, "typing")
+            await self.tg.send_chat_action(
+                chat_id,
+                "typing",
+                message_thread_id=thread_id or None,
+                business_connection_id=business_connection_id,
+            )
             try:
                 await asyncio.wait_for(done.wait(), timeout=4.0)
             except asyncio.TimeoutError:
                 pass
 
-    async def handle_message(self, msg: dict[str, Any]) -> None:
-        user = msg.get("from") or {}
-        user_id = user.get("id")
-        chat_id = (msg.get("chat") or {}).get("id")
-        msg_id = msg.get("message_id")
-        text = (msg.get("text") or "").strip()
-
-        if user_id not in self.allowed_users:
-            log.warning("Ignored message from unauthorized user_id=%s chat_id=%s", user_id, chat_id)
+    async def _maybe_auto_title_topic(self, chat_id: int, thread_id: int, prompt_text: str) -> None:
+        key = (chat_id, thread_id)
+        if key not in self._implicit_topics:
             return
-
-        if not chat_id or not text:
+        self._implicit_topics.discard(key)
+        title = " ".join(prompt_text.strip().split())[:40].strip()
+        if not title:
             return
+        try:
+            await self.tg.edit_forum_topic(chat_id, thread_id, name=title)
+        except Exception as exc:
+            log.debug("Auto-title private topic failed: %s", exc)
 
-        # Built-in bridge commands
-        if text in ("/start", "/help"):
-            await self.tg.send_text(
-                chat_id,
-                "Antigravity Telegram Bridge is ready.\n\n"
-                "Commands:\n"
-                "/new — Start a fresh conversation\n"
-                "/status — Show current session info\n"
-                "/stop — Force-stop the active session\n\n"
-                "Send any message to chat with Antigravity.",
-                reply_to_message_id=msg_id,
+    async def _run_agent_turn(
+        self,
+        *,
+        chat_id: int,
+        chat_type: str,
+        chat_title: str,
+        thread_id: int,
+        msg_id: int | None,
+        sender_id: int | None,
+        sender_name: str,
+        prompt_text: str,
+        business_connection_id: str | None = None,
+    ) -> None:
+        sess = self.get_session(chat_id, thread_id)
+        await self._enforce_live_session_cap(sess.session_key)
+
+        if chat_type == "private" and thread_id:
+            asyncio.create_task(self._maybe_auto_title_topic(chat_id, thread_id, prompt_text))
+
+        envelope = self.build_prompt_envelope(
+            chat_type=chat_type,
+            chat_title=chat_title,
+            sender_name=sender_name,
+            sender_id=sender_id,
+            thread_id=thread_id or None,
+            is_business=bool(business_connection_id),
+        )
+        full_prompt = f"{envelope}\n{prompt_text}"
+
+        is_private = (chat_type == "private") and not business_connection_id
+        is_group = chat_type in ("group", "supergroup")
+        draft_id = (
+            self._next_draft_id()
+            if (is_private and self.streaming_mode in ("auto", "draft"))
+            else None
+        )
+        cancel_event = asyncio.Event()
+        responder = StreamResponder(
+            self.tg,
+            chat_id=chat_id,
+            chat_type=chat_type,
+            thread_id=thread_id or None,
+            reply_to_msg_id=msg_id,
+            business_connection_id=business_connection_id,
+            streaming_mode=self.streaming_mode,
+            rich_mode=self.rich_messages,
+            show_tool_activity=self.show_tools,
+            draft_id=draft_id,
+            ai_action_icons=self.ai_action_icons,
+        )
+        if draft_id is not None:
+            self.active_generations[draft_id] = ActiveGeneration(
+                draft_id=draft_id,
+                chat_id=chat_id,
+                thread_id=thread_id,
+                session=sess,
+                cancel_event=cancel_event,
+                responder=responder,
             )
-            return
+        self.active_turns[sess.session_key] = (cancel_event, responder)
 
-        if text == "/new":
-            sess = self.get_session(chat_id)
-            await sess.close(force=False)
-            await self.tg.send_text(chat_id, "Started a fresh Antigravity session.", reply_to_message_id=msg_id)
-            return
+        done_typing = asyncio.Event()
+        typing_task: asyncio.Task[None] | None = None
+        reaction_task: asyncio.Task[bool] | None = None
+        bg_tasks: list[asyncio.Task[Any]] = []
+        succeeded = False
 
-        if text == "/stop":
-            sess = self.get_session(chat_id)
-            await sess.close(force=True)
-            await self.tg.send_text(chat_id, "Stopped the active Antigravity session.", reply_to_message_id=msg_id)
-            return
+        def _on_stdin_sent() -> None:
+            nonlocal typing_task, reaction_task
+            if is_group and msg_id is not None and self.group_processing_reaction[0] is not None:
+                reaction_task = asyncio.create_task(
+                    self._set_group_reaction(chat_id, msg_id, self.group_processing_reaction)
+                )
+            if responder.transport in ("rich_draft", "plain_draft"):
+                bg_tasks.append(asyncio.create_task(responder.start_thinking()))
+            else:
+                typing_task = asyncio.create_task(
+                    self._typing_loop(
+                        chat_id,
+                        done_typing,
+                        thread_id=thread_id or None,
+                        business_connection_id=business_connection_id,
+                    )
+                )
 
-        if text == "/status":
-            sess = self.get_session(chat_id)
-            status = (
-                f"Session alive: {sess.alive}\n"
-                f"Conversation ID: {sess.conversation_id or '(not started)'}\n"
-                f"Turns: {sess.turns}\n"
-                f"Workdir: {self.workdir}"
-            )
-            await self.tg.send_text(chat_id, status, reply_to_message_id=msg_id)
-            return
-
-        sess = self.get_session(chat_id)
-        done = asyncio.Event()
-        typing_task = asyncio.create_task(self._typing_loop(chat_id, done))
-
-        async def on_tool(tool_name: str) -> None:
-            if self.show_tools:
-                log.info("chat=%s running tool=%s", chat_id, tool_name)
+        reply_params = (
+            {"message_id": msg_id, "allow_sending_without_reply": True}
+            if msg_id is not None
+            else None
+        )
 
         try:
-            reply = await sess.ask(text, on_tool=on_tool)
-            await self.tg.send_text(chat_id, reply, reply_to_message_id=msg_id)
-        except Exception as exc:
-            log.exception("Failed handling message for chat %s", chat_id)
-            await sess.close(force=True)
-            await self.tg.send_text(
-                chat_id,
-                f"Error talking to Antigravity: {exc}\n\nSession reset — try sending your message again.",
-                reply_to_message_id=msg_id,
+            turn = await sess.ask(
+                full_prompt,
+                on_sent=_on_stdin_sent,
+                on_text_delta=responder.on_text_delta,
+                on_tool_start=responder.on_tool_start,
+                on_tool_done=responder.on_tool_done,
+                cancel_event=cancel_event,
             )
+        except Exception as exc:
+            log.exception("Failed handling message for session %s", sess.session_key)
+            await responder.lock_and_stop()
+            stale = _is_stale_conversation_error(str(exc))
+            await sess.close_locked(force=True, keep_conversation_id=not stale)
+            if stale:
+                self.state_store.set(sess.session_key, {"conversation_id": None, "turns": 0})
+            if self._is_butler_dm(chat_type):
+                err_text = (
+                    f"My apologies, {self._owner_addr()} — Antigravity hit an unexpected interruption."
+                    + (" The session has been reset; please try again." if stale else " Please try again shortly.")
+                )
+            else:
+                err_text = (
+                    "Antigravity encountered an unexpected error."
+                    + (" Session reset — please try again." if stale else " Please try again shortly.")
+                )
+            try:
+                await self.tg.send_formatted_text(
+                    chat_id,
+                    err_text,
+                    rich_mode="off",
+                    message_thread_id=thread_id or None,
+                    business_connection_id=business_connection_id,
+                    reply_parameters=reply_params,
+                )
+            except Exception as send_exc:
+                log.warning("Failed sending error notice to chat %s: %s", chat_id, send_exc)
+        else:
+            done_typing.set()
+            if typing_task is not None:
+                typing_task.cancel()
+
+            if turn.cancelled:
+                await responder.lock_and_stop()
+                if sess.conversation_id:
+                    self.state_store.set(
+                        sess.session_key,
+                        {
+                            "conversation_id": sess.conversation_id,
+                            "model": sess.model,
+                            "effort": sess.effort,
+                            "turns": sess.turns,
+                        },
+                    )
+                if not sess.alive and self.prewarm_sessions > 0:
+                    asyncio.create_task(sess.prewarm())
+                try:
+                    if turn.text:
+                        await responder.finalize(
+                            f"{turn.text}\n\n_(Generation stopped.)_",
+                            reply_parameters=reply_params,
+                        )
+                    else:
+                        msg_txt = (
+                            f"Halted, {self._owner_addr()}."
+                            if self._is_butler_dm(chat_type)
+                            else "Stopped."
+                        )
+                        await self.tg.send_formatted_text(
+                            chat_id,
+                            msg_txt,
+                            rich_mode="off",
+                            message_thread_id=thread_id or None,
+                            business_connection_id=business_connection_id,
+                            reply_parameters=reply_params,
+                        )
+                except Exception as stop_send_exc:
+                    log.warning("Failed sending stop confirmation to chat %s: %s", chat_id, stop_send_exc)
+            else:
+                # P0-1: Persist conversation_id, latency telemetry & memory sync BEFORE Telegram delivery
+                # so a transient Telegram delivery failure NEVER loses conversation context!
+                self.state_store.record_turn(
+                    sess.session_key,
+                    conversation_id=sess.conversation_id,
+                    model=sess.model,
+                    effort=sess.effort,
+                    latency_ms=turn.total_ms,
+                    turns=sess.turns,
+                )
+                usage = turn.usage or {}
+                log.info(
+                    "[turn] key=%s model=%s ttft_ms=%s first_tool_ms=%s total_ms=%.0f "
+                    "tools=%d in_tok=%s cache_tok=%s think_tok=%s out_tok=%s",
+                    sess.session_key,
+                    sess.model or "default",
+                    f"{turn.ttft_ms:.0f}" if turn.ttft_ms is not None else "n/a",
+                    f"{turn.first_tool_ms:.0f}" if turn.first_tool_ms is not None else "n/a",
+                    turn.total_ms,
+                    turn.tools_count,
+                    usage.get("input_tokens", 0),
+                    usage.get("cache_read_tokens", 0),
+                    usage.get("thinking_tokens", 0),
+                    usage.get("output_tokens", 0),
+                )
+                self.memory.schedule_push(reason="turn")
+
+                try:
+                    await responder.finalize(turn.text, reply_parameters=reply_params)
+                    succeeded = True
+                except Exception as deliver_exc:
+                    log.warning(
+                        "Telegram delivery failed for session %s (%s); retrying once as plain text (keeping conversation_id)",
+                        sess.session_key,
+                        deliver_exc,
+                    )
+                    try:
+                        plain_text = sanitize_file_links(turn.text).strip() or "(completed with no text output)"
+                        for c_idx in range(0, len(plain_text), TELEGRAM_TEXT_MAX_LEN):
+                            chunk = plain_text[c_idx : c_idx + TELEGRAM_TEXT_MAX_LEN]
+                            await self.tg.send_message(
+                                chat_id,
+                                chunk,
+                                message_thread_id=thread_id or None,
+                                business_connection_id=business_connection_id,
+                                reply_parameters=reply_params if c_idx == 0 else None,
+                                link_preview_options={"is_disabled": True},
+                            )
+                        succeeded = True
+                    except Exception as retry_exc:
+                        log.error(
+                            "Plain-text delivery retry also failed for session %s: %s",
+                            sess.session_key,
+                            retry_exc,
+                        )
         finally:
-            done.set()
-            typing_task.cancel()
+            done_typing.set()
+            if typing_task is not None:
+                typing_task.cancel()
+            for t in bg_tasks:
+                if not t.done():
+                    t.cancel()
+            if draft_id is not None:
+                self.active_generations.pop(draft_id, None)
+            cur_active = self.active_turns.get(sess.session_key)
+            if cur_active is not None and cur_active[0] is cancel_event:
+                self.active_turns.pop(sess.session_key, None)
+            if reaction_task is not None and msg_id is not None:
+                try:
+                    reacted = await reaction_task
+                except Exception:
+                    reacted = False
+                if reacted:
+                    await self._finish_group_reaction(chat_id, msg_id, succeeded=succeeded)
+
+    # ------------------------------------------------------------------
+    # Update handlers (messages, albums, stop, callbacks, guest, inline, business)
+    # ------------------------------------------------------------------
+
+    async def handle_message(self, msg: dict[str, Any], *, is_business: bool = False) -> None:
+        chat = msg.get("chat") or {}
+        chat_id = chat.get("id")
+        chat_type = str(chat.get("type") or "private")
+        thread_id = int(msg.get("message_thread_id") or 0)
+
+        # Record implicit private-chat topics created by Telegram clients
+        ftc = msg.get("forum_topic_created")
+        if isinstance(ftc, dict) and ftc.get("is_name_implicit") and chat_type == "private" and thread_id:
+            self._implicit_topics.add((int(chat_id), thread_id))
+
+        user = msg.get("from") or {}
+        user_id = user.get("id")
+        if chat_id is None or user_id is None:
+            return
+        chat_id = int(chat_id)
+        user_id = int(user_id)
+
+        # Business message authorization & rights check
+        biz_id = msg.get("business_connection_id") if is_business else None
+        if is_business:
+            if not self.enable_business_mode or not biz_id:
+                return
+            conn = self._business_connections.get(biz_id)
+            if not conn or not conn.get("is_enabled"):
+                return
+            if user_id == conn.get("user_id") or user.get("is_bot"):
+                return
+            rights = conn.get("rights") or {}
+            if not rights.get("can_reply", True):
+                return
+            if rights.get("can_read_messages") and msg.get("message_id"):
+                asyncio.create_task(
+                    self.tg.read_business_message(biz_id, chat_id, int(msg["message_id"]))
+                )
+        else:
+            # Standard DM / group authorization + Bot-to-Bot loop protection
+            if user.get("is_bot"):
+                if not (self.allow_bot_to_bot and user_id in self.allowed_bot_ids):
+                    return
+                if not self._check_b2b_guard(chat_id, user_id, msg.get("text") or msg.get("caption") or ""):
+                    return
+            else:
+                if user_id not in self.allowed_users:
+                    log.warning("Ignored message from unauthorized user_id=%s chat_id=%s", user_id, chat_id)
+                    return
+                # Human message resets B2B consecutive turn counter
+                self._b2b_consecutive[chat_id] = 0
+
+        # Group enabled & allowlist check BEFORE album buffering (mention gating runs on full album)
+        is_group = chat_type in ("group", "supergroup") and not is_business
+        if is_group:
+            if self.group_mode == "off":
+                return
+            if self.allowed_group_ids and chat_id not in self.allowed_group_ids:
+                return
+
+        # Media group (album) debouncing (0.6s sliding window)
+        mg_id = msg.get("media_group_id")
+        if mg_id:
+            mg_key = f"{chat_id}:{mg_id}"
+            self._media_groups.setdefault(mg_key, []).append(msg)
+            old_timer = self._media_group_timers.get(mg_key)
+            if old_timer is not None and not old_timer.done():
+                old_timer.cancel()
+
+            async def _flush_album(key: str, biz: bool) -> None:
+                try:
+                    await asyncio.sleep(0.6)
+                except asyncio.CancelledError:
+                    return
+                album = self._media_groups.pop(key, [])
+                self._media_group_timers.pop(key, None)
+                if album:
+                    await self._dispatch_album(album, is_business=biz)
+
+            self._media_group_timers[mg_key] = asyncio.create_task(_flush_album(mg_key, is_business))
+            return
+
+        # Group trigger gating for non-album messages
+        if is_group and not self._should_handle_group_message(msg):
+            return
+
+        # Check slash commands first
+        raw_text = (msg.get("text") or "").strip()
+        cmd, cmd_args, other_bot = self._parse_command(raw_text)
+        if other_bot:
+            return
+        if cmd is not None and not is_business:
+            await self._handle_command(cmd, cmd_args, msg)
+            return
+
+        # Extract full rich payload (text, rich_message, media, quotes, replies, etc.)
+        payload_text = await self.extract_message_payload(msg)
+        if chat_type in ("group", "supergroup"):
+            payload_text = self._strip_bot_mentions(payload_text)
+        if not payload_text:
+            return
+
+        sender_name = str(user.get("first_name") or user.get("username") or user_id)
+        await self._run_agent_turn(
+            chat_id=chat_id,
+            chat_type=chat_type,
+            chat_title=str(chat.get("title") or ""),
+            thread_id=thread_id,
+            msg_id=msg.get("message_id"),
+            sender_id=user_id,
+            sender_name=sender_name,
+            prompt_text=payload_text,
+            business_connection_id=biz_id,
+        )
+
+    async def _dispatch_album(self, album: list[dict[str, Any]], *, is_business: bool = False) -> None:
+        first = album[0]
+        chat = first.get("chat") or {}
+        chat_id = int(chat["id"])
+        chat_type = str(chat.get("type") or "private")
+        thread_id = int(first.get("message_thread_id") or 0)
+        user = first.get("from") or {}
+        user_id = int(user.get("id") or 0)
+        biz_id = first.get("business_connection_id") if is_business else None
+
+        if chat_type in ("group", "supergroup") and not is_business:
+            if not any(self._should_handle_group_message(m) for m in album):
+                return
+
+        # Prefer reacting/replying to the message carrying the mention/caption (fallback first)
+        trigger_msg = next(
+            (m for m in album if self._is_bot_mentioned(m) or m.get("caption")),
+            first,
+        )
+
+        extracted: list[str] = []
+        for m in album:
+            part = await self.extract_message_payload(m)
+            if part:
+                extracted.append(part)
+        combined = "\n".join(extracted).strip()
+        if chat_type in ("group", "supergroup"):
+            combined = self._strip_bot_mentions(combined)
+        if not combined:
+            return
+
+        await self._run_agent_turn(
+            chat_id=chat_id,
+            chat_type=chat_type,
+            chat_title=str(chat.get("title") or ""),
+            thread_id=thread_id,
+            msg_id=trigger_msg.get("message_id"),
+            sender_id=user_id,
+            sender_name=str(user.get("first_name") or user.get("username") or user_id),
+            prompt_text=combined,
+            business_connection_id=biz_id,
+        )
+
+    async def handle_stopped_generation(self, evt: dict[str, Any]) -> None:
+        """
+        Handle Bot API 10.3+ `stopped_message_generation` update.
+        Indexes strictly by globally unique `draft_id` to work around `tdlib/telegram-bot-api#891`
+        where Telegram sends `chat.id == bot_id` inside private-chat forum topics.
+        """
+        raw_draft_id = evt.get("draft_id")
+        try:
+            draft_id = int(raw_draft_id)
+        except (TypeError, ValueError):
+            return
+
+        gen = self.active_generations.get(draft_id)
+        if gen is None:
+            log.debug("Ignoring stopped_message_generation for unknown draft_id=%s", draft_id)
+            return
+
+        evt_chat_id = (evt.get("chat") or {}).get("id")
+        if evt_chat_id is not None and int(evt_chat_id) not in (gen.chat_id, self.bot_id):
+            log.warning(
+                "draft_id=%s chat mismatch (got %s, expected %s or bot_id=%s)",
+                draft_id,
+                evt_chat_id,
+                gen.chat_id,
+                self.bot_id,
+            )
+            return
+
+        evt_thread_id = evt.get("message_thread_id")
+        if gen.thread_id and evt_thread_id is not None and int(evt_thread_id) != gen.thread_id:
+            return
+
+        log.info("User stopped generation draft_id=%s chat=%s thread=%s", draft_id, gen.chat_id, gen.thread_id)
+        gen.cancel_event.set()
+        await gen.responder.lock_and_stop()
+        asyncio.create_task(gen.session.cancel_active_turn())
+
+    async def handle_callback_query(self, cb: dict[str, Any]) -> None:
+        cb_id = str(cb.get("id") or "")
+        user_id = int((cb.get("from") or {}).get("id") or 0)
+        data = str(cb.get("data") or "")
+
+        if user_id not in self.allowed_users:
+            await self.tg.answer_callback_query(cb_id, text="Unauthorized.", show_alert=True)
+            return
+
+        msg = cb.get("message") or {}
+        chat = msg.get("chat") or {}
+        chat_id = chat.get("id")
+        msg_id = msg.get("message_id")
+        thread_id = int(msg.get("message_thread_id") or 0)
+        inline_msg_id = cb.get("inline_message_id")
+
+        if data.startswith("mdl:"):
+            preset = data.split(":", 1)[1]
+            if chat_id is None:
+                await self.tg.answer_callback_query(cb_id, text="No chat context.")
+                return
+            sess = self.get_session(int(chat_id), thread_id)
+            new_m, new_e = normalize_model_and_effort(preset, sess.effort)
+            sess.model = new_m
+            sess.effort = new_e
+            self.state_store.set(sess.session_key, {"model": new_m, "effort": new_e})
+            await sess.close_locked(force=False, keep_conversation_id=True)
+            if self.prewarm_sessions > 0:
+                asyncio.create_task(sess.prewarm())
+            await self.tg.answer_callback_query(cb_id, text=f"Model: {new_m or 'default'}")
+            updated = (
+                f"**Model Selection**\n"
+                f"Current: `{new_m or '(CLI default)'}`"
+                + (f" (effort: `{new_e}`)" if new_e else "")
+            )
+            await self._edit_callback_message(
+                updated,
+                chat_id=chat_id,
+                msg_id=msg_id,
+                inline_msg_id=inline_msg_id,
+                reply_markup=self._model_keyboard(new_m),
+            )
+            return
+
+        if data.startswith("eff:"):
+            lvl = data.split(":", 1)[1]
+            if chat_id is None:
+                await self.tg.answer_callback_query(cb_id, text="No chat context.")
+                return
+            sess = self.get_session(int(chat_id), thread_id)
+            norm_m, norm_e = normalize_model_and_effort(sess.model, lvl)
+            sess.effort = norm_e
+            self.state_store.set(sess.session_key, {"effort": norm_e})
+            await sess.close_locked(force=False, keep_conversation_id=True)
+            if self.prewarm_sessions > 0:
+                asyncio.create_task(sess.prewarm())
+            await self.tg.answer_callback_query(cb_id, text=f"Effort: {norm_e or 'default'}")
+            updated = (
+                f"**Reasoning Effort**\n"
+                f"Current: `{norm_e or '(model default)'}` (model: `{norm_m or 'default'}`)"
+            )
+            await self._edit_callback_message(
+                updated,
+                chat_id=chat_id,
+                msg_id=msg_id,
+                inline_msg_id=inline_msg_id,
+                reply_markup=self._effort_keyboard(norm_e),
+            )
+            return
+
+        if data.startswith("act:"):
+            action = data.split(":", 1)[1]
+            if action == "sync":
+                await self.tg.answer_callback_query(cb_id, text="Syncing memory…")
+                res = await self.memory.sync_now(reason="callback")
+                if chat_id is not None:
+                    sess = self.get_session(int(chat_id), thread_id)
+                    await self._edit_callback_message(
+                        f"{self._format_status_text(sess)}\n\n_{res}_",
+                        chat_id=chat_id,
+                        msg_id=msg_id,
+                        inline_msg_id=inline_msg_id,
+                        reply_markup=self._status_keyboard(),
+                    )
+                return
+            if action == "new" and chat_id is not None:
+                sess = self.get_session(int(chat_id), thread_id)
+                await self._cancel_session_turn(sess.session_key, sess)
+                await sess.close_locked(force=False, keep_conversation_id=False)
+                self.state_store.set(sess.session_key, {"conversation_id": None, "turns": 0})
+                if self.prewarm_sessions > 0:
+                    asyncio.create_task(sess.prewarm())
+                await self.tg.answer_callback_query(cb_id, text="Fresh session started.")
+                await self._edit_callback_message(
+                    self._format_status_text(sess),
+                    chat_id=chat_id,
+                    msg_id=msg_id,
+                    inline_msg_id=inline_msg_id,
+                    reply_markup=self._status_keyboard(),
+                )
+                return
+            if action == "compact" and chat_id is not None:
+                await self.tg.answer_callback_query(cb_id, text="Compacting…")
+                sess = self.get_session(int(chat_id), thread_id)
+                await self._handle_compact_command(
+                    sess, "", int(chat_id), str(chat.get("type") or "private"), thread_id, None, user_id, None, None
+                )
+                return
+
+        if data.startswith("inl:") and inline_msg_id:
+            tok = data.split(":", 1)[1]
+            query_text = self._inline_queries.pop(tok, "")
+            if not query_text:
+                await self.tg.answer_callback_query(cb_id, text="Query expired.", show_alert=True)
+                return
+            await self.tg.answer_callback_query(cb_id, text="Working…")
+            await self._resolve_inline_answer(inline_msg_id, query_text, user_id)
+            return
+
+        await self.tg.answer_callback_query(cb_id)
+
+    async def _edit_callback_message(
+        self,
+        markdown_text: str,
+        *,
+        chat_id: int | None,
+        msg_id: int | None,
+        inline_msg_id: str | None,
+        reply_markup: dict[str, Any] | None = None,
+    ) -> None:
+        html_txt = markdown_to_telegram_html(markdown_text)
+        try:
+            if inline_msg_id:
+                await self.tg.edit_message_text(
+                    html_txt,
+                    inline_message_id=inline_msg_id,
+                    parse_mode="HTML",
+                    reply_markup=reply_markup,
+                    link_preview_options={"is_disabled": True},
+                )
+            elif chat_id is not None and msg_id is not None:
+                await self.tg.edit_message_text(
+                    html_txt,
+                    chat_id=chat_id,
+                    message_id=msg_id,
+                    parse_mode="HTML",
+                    reply_markup=reply_markup,
+                    link_preview_options={"is_disabled": True},
+                )
+        except TelegramAPIError as exc:
+            if not exc.is_not_modified:
+                log.debug("Callback message edit failed: %s", exc)
+
+    async def handle_guest_message(self, msg: dict[str, Any]) -> None:
+        """Bot API 10.0 Guest Mode: authorized caller only, isolated guest session, inline_message_id edit."""
+        if not self.enable_guest_mode:
+            return
+        caller = msg.get("guest_bot_caller_user") or msg.get("from") or {}
+        caller_id = caller.get("id")
+        if caller_id not in self.allowed_users:
+            log.warning("Ignored unauthorized guest_message from user_id=%s", caller_id)
+            return
+
+        qid = msg.get("guest_query_id")
+        if not qid:
+            return
+
+        # Must answer immediately via answerGuestQuery (guest bots get PEER_ID_INVALID on sendMessage)
+        sent_guest = await self.tg.answer_guest_query(
+            str(qid),
+            {
+                "type": "article",
+                "id": "1",
+                "title": "Antigravity",
+                "input_message_content": {"message_text": "⏳ Thinking…"},
+            },
+        )
+        inline_msg_id = sent_guest.get("inline_message_id")
+        if not inline_msg_id:
+            return
+
+        caller_chat_id = int(
+            (msg.get("guest_bot_caller_chat") or msg.get("chat") or {}).get("id") or caller_id
+        )
+        prompt_body = self._strip_bot_mentions(await self.extract_message_payload(msg))
+        if not prompt_body:
+            await self.tg.edit_message_text(
+                "Please include a question when summoning me.",
+                inline_message_id=inline_msg_id,
+            )
+            return
+
+        envelope = self.build_prompt_envelope(
+            chat_type="group",
+            sender_name=str(caller.get("first_name") or caller.get("username") or caller_id),
+            sender_id=int(caller_id),
+            is_guest=True,
+        )
+        sess = self.get_session(caller_chat_id, 0, prefix="guest")
+        try:
+            turn = await sess.ask(f"{envelope}\n{prompt_body}")
+            html_reply = markdown_to_telegram_html(turn.text)
+            if len(html_reply) > TELEGRAM_TEXT_MAX_LEN:
+                html_reply = markdown_to_telegram_html(
+                    split_markdown_chunks(turn.text, limit=3800)[0]
+                )
+            try:
+                await self.tg.edit_message_text(
+                    html_reply,
+                    inline_message_id=inline_msg_id,
+                    parse_mode="HTML",
+                    link_preview_options={"is_disabled": True},
+                )
+            except TelegramAPIError as exc:
+                if exc.is_bad_request:
+                    await self.tg.edit_message_text(
+                        sanitize_file_links(turn.text)[:TELEGRAM_TEXT_MAX_LEN],
+                        inline_message_id=inline_msg_id,
+                        link_preview_options={"is_disabled": True},
+                    )
+                elif not exc.is_not_modified:
+                    raise
+        except Exception as exc:
+            await self.tg.edit_message_text(
+                f"Guest request failed: {exc}",
+                inline_message_id=inline_msg_id,
+            )
+
+    async def handle_inline_query(self, iq: dict[str, Any]) -> None:
+        if not self.enable_inline_mode:
+            return
+        user_id = (iq.get("from") or {}).get("id")
+        iq_id = str(iq.get("id") or "")
+        if user_id not in self.allowed_users:
+            await self.tg.answer_inline_query(iq_id, [], cache_time=0, is_personal=True)
+            return
+        query = (iq.get("query") or "").strip()
+        if not query:
+            await self.tg.answer_inline_query(iq_id, [], cache_time=0, is_personal=True)
+            return
+        tok = secrets.token_hex(8)
+        self._inline_queries[tok] = query
+        while len(self._inline_queries) > 100:
+            self._inline_queries.popitem(last=False)
+
+        result = {
+            "type": "article",
+            "id": tok,
+            "title": f"Ask Antigravity: {query[:60]}",
+            "description": "Tap to post placeholder and generate answer",
+            "input_message_content": {
+                "message_text": f"Query: {query[:500]}\n\nTap below to generate answer.",
+            },
+            "reply_markup": {
+                "inline_keyboard": [
+                    [{"text": "Generate Answer", "callback_data": f"inl:{tok}", "style": "primary"}]
+                ]
+            },
+        }
+        await self.tg.answer_inline_query(iq_id, [result], cache_time=0, is_personal=True)
+
+    async def _resolve_inline_answer(self, inline_msg_id: str, query_text: str, user_id: int) -> None:
+        await self.tg.edit_message_text("⏳ Thinking…", inline_message_id=inline_msg_id)
+        envelope = self.build_prompt_envelope(
+            chat_type="group",
+            sender_name=str(user_id),
+            sender_id=user_id,
+            is_guest=True,
+        )
+        cmd = self._build_agy_cmd(
+            model=self.default_model or MODEL_PRESETS["fast"],
+            effort="",
+            one_shot_prompt=f"{envelope}\n{query_text}",
+            output_format="json",
+        )
+        proc: asyncio.subprocess.Process | None = None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                cwd=self.workdir,
+                env=_agy_subprocess_env(),
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            try:
+                stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=120.0)
+            except asyncio.TimeoutError:
+                proc.kill()
+                await proc.wait()
+                raise RuntimeError("timed out after 120s")
+            stdout = stdout_b.decode("utf-8", errors="replace").strip()
+            if proc.returncode != 0:
+                raise RuntimeError(stderr_b.decode("utf-8", errors="replace")[:200] or "failed")
+            data = json.loads(stdout)
+            reply = (data.get("response") or "").strip() or "(empty response)"
+            html_reply = markdown_to_telegram_html(split_markdown_chunks(reply, limit=3800)[0])
+            await self.tg.edit_message_text(
+                html_reply,
+                inline_message_id=inline_msg_id,
+                parse_mode="HTML",
+                link_preview_options={"is_disabled": True},
+            )
+        except Exception as exc:
+            if proc is not None and proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+            await self.tg.edit_message_text(
+                f"Inline query failed: {exc}",
+                inline_message_id=inline_msg_id,
+            )
+
+    def handle_business_connection(self, bc: dict[str, Any]) -> None:
+        if not self.enable_business_mode:
+            return
+        user_id = (bc.get("user") or {}).get("id")
+        if user_id not in self.allowed_users:
+            return
+        bc_id = bc.get("id")
+        if bc_id:
+            self._business_connections[str(bc_id)] = {
+                "user_id": int(user_id),
+                "is_enabled": bool(bc.get("is_enabled", True)),
+                "rights": bc.get("rights") or {},
+            }
+
+    async def process_update(self, upd: dict[str, Any]) -> None:
+        """Dispatch a single Telegram Update object."""
+        if "stopped_message_generation" in upd:
+            await self.handle_stopped_generation(upd["stopped_message_generation"])
+            return
+        if "callback_query" in upd:
+            await self.handle_callback_query(upd["callback_query"])
+            return
+        if "guest_message" in upd:
+            await self.handle_guest_message(upd["guest_message"])
+            return
+        if "inline_query" in upd:
+            await self.handle_inline_query(upd["inline_query"])
+            return
+        if "business_connection" in upd:
+            self.handle_business_connection(upd["business_connection"])
+            return
+        if "business_message" in upd:
+            await self.handle_message(upd["business_message"], is_business=True)
+            return
+        if "message" in upd:
+            await self.handle_message(upd["message"], is_business=False)
+            return
 
     async def run(self) -> None:
         log.info(
-            "Starting Antigravity Telegram Bridge (allowed_users=%s, workdir=%s)",
+            "Starting Antigravity Telegram Bridge v2.0.0 (allowed_users=%s, workdir=%s, mode=%s, streaming=%s, rich=%s, group_mode=%s)",
             sorted(self.allowed_users),
             self.workdir,
+            self.agy_mode,
+            self.streaming_mode,
+            self.rich_messages,
+            self.group_mode,
         )
+        await self.bootstrap()
+
         offset: int | None = None
         pending_tasks: set[asyncio.Task[None]] = set()
 
-        while not self._stop_event.is_set():
-            try:
-                updates = await self.tg.get_updates(offset=offset, timeout=30)
-                for upd in updates:
-                    offset = upd["update_id"] + 1
-                    msg = upd.get("message")
-                    if not msg:
-                        continue
-                    task = asyncio.create_task(self.handle_message(msg))
-                    pending_tasks.add(task)
-                    task.add_done_callback(pending_tasks.discard)
-            except urllib.error.URLError as exc:
-                log.warning("Network error polling Telegram: %s (retrying in 5s)", exc)
-                await asyncio.sleep(5)
-            except Exception as exc:
-                log.exception("Unexpected error in polling loop: %s (retrying in 5s)", exc)
-                await asyncio.sleep(5)
+        try:
+            while not self._stop_event.is_set():
+                try:
+                    updates = await self.tg.get_updates(
+                        offset=offset,
+                        timeout=30,
+                        allowed_updates=ALLOWED_UPDATES,
+                    )
+                    for upd in updates:
+                        offset = upd["update_id"] + 1
+                        task = asyncio.create_task(self.process_update(upd))
+                        pending_tasks.add(task)
+                        task.add_done_callback(pending_tasks.discard)
+                except TelegramAPIError as exc:
+                    if exc.is_rate_limit and exc.retry_after:
+                        await asyncio.sleep(min(exc.retry_after + 0.5, 30.0))
+                    else:
+                        log.warning("Telegram error polling updates: %s (retrying in 5s)", exc)
+                        await asyncio.sleep(5.0)
+                except OSError as exc:
+                    log.warning("Network error polling Telegram: %s (retrying in 5s)", exc)
+                    await asyncio.sleep(5.0)
+                except Exception as exc:
+                    log.exception("Unexpected error in polling loop: %s (retrying in 5s)", exc)
+                    await asyncio.sleep(5.0)
+        finally:
+            await self.shutdown(pending_tasks)
 
+    async def shutdown(self, pending_tasks: set[asyncio.Task[None]] | None = None) -> None:
+        if self._idle_task is not None and not self._idle_task.done():
+            self._idle_task.cancel()
+        for t in list(self._media_group_timers.values()):
+            t.cancel()
+        if pending_tasks:
+            for t in list(pending_tasks):
+                t.cancel()
+            await asyncio.gather(*pending_tasks, return_exceptions=True)
         for sess in list(self.sessions.values()):
-            await sess.close(force=True)
+            await sess.close(force=True, keep_conversation_id=True)
+        await self.memory.stop()
+        self.tg.close()
 
     def request_stop(self) -> None:
         self._stop_event.set()

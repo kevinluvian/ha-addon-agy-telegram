@@ -1,7 +1,7 @@
 name: "Antigravity Telegram Bridge"
-version: "1.0.4"
+version: "2.0.0"
 slug: "agy_telegram_bridge"
-description: "Chat with Google Antigravity CLI (agy) via Telegram, with optional local Home Assistant control"
+description: "Google Antigravity CLI (agy) Telegram AI Agent bridge with streaming, persistent memory, and local Home Assistant control"
 arch:
   - aarch64
   - amd64
@@ -21,6 +21,31 @@ options:
   agy_effort: ""
   enable_ha_skill: true
   log_level: "INFO"
+  persona_style: "butler"
+  owner_name: ""
+  streaming_mode: "auto"
+  rich_messages: "auto"
+  show_tool_activity: true
+  group_mode: "mention"
+  allowed_group_ids: ""
+  group_processing_reaction: "👀"
+  group_done_reaction: ""
+  enable_private_topics: true
+  enable_guest_mode: false
+  enable_inline_mode: false
+  enable_business_mode: false
+  allow_bot_to_bot: false
+  allowed_bot_ids: ""
+  auto_configure_bot_settings: true
+  prewarm_sessions: 1
+  max_live_sessions: 4
+  session_idle_timeout_min: 60
+  memory_sync_repo: ""
+  memory_sync_token: ""
+  memory_sync_branch: "main"
+  memory_sync_interval_sec: 300
+  memory_dream_hour: 4
+  memory_dream_model: "gemini-4-hydrogen-medium"
 schema:
   telegram_bot_token: password
   allowed_user_ids: str
@@ -29,3 +54,28 @@ schema:
   agy_effort: str?
   enable_ha_skill: bool
   log_level: list(DEBUG|INFO|WARNING|ERROR)
+  persona_style: list(butler|neutral|custom)
+  owner_name: str?
+  streaming_mode: list(auto|draft|edit|off)
+  rich_messages: list(auto|on|off)
+  show_tool_activity: bool
+  group_mode: list(mention|all|off)
+  allowed_group_ids: str?
+  group_processing_reaction: str?
+  group_done_reaction: str?
+  enable_private_topics: bool
+  enable_guest_mode: bool
+  enable_inline_mode: bool
+  enable_business_mode: bool
+  allow_bot_to_bot: bool
+  allowed_bot_ids: str?
+  auto_configure_bot_settings: bool
+  prewarm_sessions: int(0,4)
+  max_live_sessions: int(1,8)
+  session_idle_timeout_min: int(5,1440)
+  memory_sync_repo: str?
+  memory_sync_token: password?
+  memory_sync_branch: str?
+  memory_sync_interval_sec: int(30,3600)
+  memory_dream_hour: int(-1,23)
+  memory_dream_model: str?

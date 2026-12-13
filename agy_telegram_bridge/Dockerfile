@@ -43,10 +43,17 @@ ENV PATH="/usr/local/bin:/root/.local/bin:${PATH}"
 
 WORKDIR /app
 COPY bot.py /app/bot.py
+COPY tg_api.py /app/tg_api.py
+COPY tg_format.py /app/tg_format.py
+COPY memory_sync.py /app/memory_sync.py
+COPY ha_ctl.py /app/ha_ctl.py
 COPY run.sh /app/run.sh
 COPY home_assistant_skill.md /app/home_assistant_skill.md
+COPY memory_protocol.md /app/memory_protocol.md
 COPY build_ttyd_index.py /app/build_ttyd_index.py
-RUN chmod +x /app/bot.py /app/run.sh /app/build_ttyd_index.py \
+COPY personas/ /app/personas/
+RUN chmod +x /app/bot.py /app/run.sh /app/build_ttyd_index.py /app/ha_ctl.py \
+    && ln -sf /app/ha_ctl.py /usr/local/bin/ha-ctl \
     && python3 /app/build_ttyd_index.py /usr/local/bin/ttyd /app/ttyd_index.html
 
 CMD ["/app/run.sh"]

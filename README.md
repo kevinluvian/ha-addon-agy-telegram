@@ -1,52 +1,146 @@
-# Antigravity Telegram Bridge — Home Assistant OS Add-on (Raspberry Pi 64-bit)
+# Antigravity Telegram Bridge — Home Assistant OS Add-on (v2.0.0)
 
-Run **Google Antigravity CLI (`agy`)** directly on your **Raspberry Pi running Home Assistant OS (64-bit `aarch64`)** and chat with it from **Telegram**, with direct local access to control your Home Assistant instance via the Supervisor API.
+Run **Google Antigravity CLI (`agy`)** directly on **64-bit Home Assistant OS** (Raspberry Pi 3/4/5 `aarch64` or `amd64`) and chat with it from **Telegram** — with full **Telegram Bot API 10.5 AI Agents** support, low-latency streaming & session pre-warming, a refined **steward/butler persona**, **persistent cross-conversation memory** (with bi-directional private GitHub sync), and single-call local **Home Assistant** control via the Supervisor API.
+
+## Key Features (v2.0.0)
+
+- **Telegram Bot API 10.5 AI Agents:**
+  - **Live Streaming Drafts & Native Stop:** Streams partial replies in real time via `sendRichMessageDraft` / `sendMessageDraft` with `<tg-thinking>` tool activity indicators and a native **Stop** button (`stopped_message_generation`).
+  - **Rich Messages & Safe HTML:** Automatically uses `sendRichMessage` (tables, headings, task lists, math, up to 32,768 chars) when helpful, with clean Markdown-to-Telegram HTML conversion, tag-safe splitting, `file://` URI sanitization, and plain-text fallback.
+  - **Private-Chat Topics & Forum Supergroups:** Per-`(chat_id, message_thread_id)` isolated sessions, optional private-chat topic sidebar, and `/topic` management.
+  - **Group Chat Support & Processing Reactions:** Configurable `group_mode` (`mention` | `all` | `off`), optional `allowed_group_ids`, configurable processing emoji reaction via `setMessageReaction` (e.g. `👀` or `🫡`, automatically cleared or updated on completion), and **ephemeral group commands** (`is_ephemeral: true`) so `/status`, `/model`, `/effort`, and `/memory` never leak private details into group chats.
+  - **Rich Media Inputs:** Handles photos, documents, voice/audio, video, stickers, locations, contacts, polls, checklists, quotes, replies, inbound rich messages, and album batches (`media_group_id`) staged safely in `.telegram_inbox/`.
+  - **Interactive Controls & Opt-In Agent Modes:** Inline buttons for `/model` and `/effort`, plus opt-in **Guest Mode**, **Inline Mode**, **Telegram Business Secretary Mode**, and **Bot-to-Bot** communication (with loop guards).
+- **Low-Latency Architecture:**
+  - Persistent HTTP/1.1 keep-alive connection pooling (`TCP_NODELAY`) to `api.telegram.org` (zero third-party Python dependencies — stdlib only).
+  - Asynchronous `agy` session pre-warming on startup and after `/new`, plus LRU session eviction with automatic `--conversation` resume across restarts (`/data/home/state.json`).
+  - Fast model presets (`/model fast|balanced|smart|deep|max|orchestrator`), one-shot `/fast` and `/deep` commands, and `/compact` context compaction.
+  - Baked-in `/usr/local/bin/ha-ctl` CLI helper that executes Home Assistant service calls and verifies post-action state in a single `<50ms` local call.
+- **Default Butler Persona (`butler` | `neutral` | `custom`):**
+  - Default steward persona blending **Watari** (*Death Note*), **Sebas Tian** (*Overlord*), and **Sebastian Michaelis** (*Kuroshitsuji*) — calm, concise, relentlessly thorough on your behalf, and strictly discreet in group chats.
+  - Switchable to `neutral` or `custom` (editable `/data/home/workspace/PERSONA.md`, no rebuild required).
+- **Persistent Cross-Conversation Memory & Git Sync:**
+  - Survives `/new`, restarts, and add-on upgrades in `/data/home/workspace/memory/` (`CORE.md` ≤ 3 KB always-on ledger, `topics/*.md`, append-only `inbox/`, `archive/`).
+  - Zero-LLM instant `/remember`, `/forget`, and `/memory` commands, optional off-peak nightly consolidation ("dreaming"), pre-push secret scanner, and conflict-safe bi-directional sync with a private GitHub repository shared across Antigravity Cloud, Desktop App, CLI, and IDE.
 
 ## Requirements
 
-- **64-bit Home Assistant OS** on Raspberry Pi 3 / 4 / 5 (`aarch64` — `agy` requires 64-bit Linux + glibc, so this add-on uses `debian:bookworm-slim` instead of Alpine)
+- **64-bit Home Assistant OS** (`aarch64` on Raspberry Pi 3/4/5, or `amd64` — `agy` requires 64-bit Linux + glibc, so this add-on uses `debian:bookworm-slim` instead of Alpine)
 - A Telegram bot token from `@BotFather`
 - Your numeric Telegram user ID (message `@userinfobot` on Telegram)
 
-> **Check your Pi architecture:** In HA, go to **Settings → System → Repairs → ⋮ → System information** and verify `arch` is `aarch64` (not 32-bit `armv7`).
+> **Check your architecture:** In Home Assistant, go to **Settings → System → Repairs → ⋮ → System information** and verify `arch` is `aarch64` or `amd64` (not 32-bit `armv7`).
 
 ## Install on Home Assistant OS
 
-### Option A — Local Add-on (no GitHub required)
-1. Copy the `agy_telegram_bridge` folder onto your Raspberry Pi into `/addons/agy_telegram_bridge` (using the **Samba share** or **SSH & Web Terminal** add-on).
-   - *(Note: On newer 2026 HA releases, "Add-ons" may be labeled **Apps** in Settings, and local add-ons live in `/addons/`.)*
-2. In Home Assistant, go to **Settings → Add-ons (or Apps) → Add-on Store**.
-3. Click **⋮ (top right) → Check for updates**, then refresh the page.
-4. Scroll to **Local add-ons**, click **Antigravity Telegram Bridge**, and click **Install**.
+### Option A — Custom GitHub Repository (Recommended)
+1. In Home Assistant, go to **Settings → Add-ons (or Apps) → Add-on Store → ⋮ → Repositories**.
+2. Add this repository URL and refresh.
+3. Click **Antigravity Telegram Bridge → Install**.
    - *(First build takes ~2–3 minutes on a Raspberry Pi while it installs Python, `ttyd`, and `agy`.)*
 
-### Option B — Custom GitHub Repository
-1. Push the entire `ha-addon-agy-telegram` folder to a GitHub repository.
-2. In HA, go to **Settings → Add-ons → Add-on Store → ⋮ → Repositories** and paste your repo URL.
-3. Click **Antigravity Telegram Bridge → Install**.
+### Option B — Local Add-on
+1. Copy the `agy_telegram_bridge` folder into `/addons/agy_telegram_bridge` on your Home Assistant host (via Samba or SSH).
+2. Go to **Settings → Add-ons → Add-on Store → ⋮ → Check for updates**, refresh, and install from **Local add-ons**.
 
 ## Configure & First-Time Sign-In
 
-1. Open the add-on's **Configuration** tab and fill in:
+1. Open the add-on's **Configuration** tab and set at minimum:
    - **`telegram_bot_token`**: Your `@BotFather` token
-   - **`allowed_user_ids`**: Your numeric Telegram user ID (e.g. `123456789`)
-   - **`enable_ha_skill`**: `true` (automatically gives Antigravity a local Home Assistant skill via `http://supervisor/core/api` + `$SUPERVISOR_TOKEN` — no hardcoded tokens!)
-2. Click **Save**, go to the **Info** tab, enable **Start on boot** & **Watchdog**, and click **Start**.
-3. Click **Open Web UI** (opens a built-in terminal inside Home Assistant via Ingress).
-4. In that terminal, run:
+   - **`allowed_user_ids`**: Comma-separated numeric Telegram user IDs (the first ID is treated as the primary owner)
+   - **`owner_name`** *(optional)*: Your first name (used by the butler persona in private DMs, e.g. `Master <Name>`; leave blank for `Sir`)
+   - **`agy_model`** *(optional)*: Recommended fast flagship default is `gemini-4-neon-low` (or leave blank for CLI default; switch anytime in Telegram via `/model`)
+   - **`enable_ha_skill`**: `true` (gives `agy` fast local Home Assistant control via `/usr/local/bin/ha-ctl` and `http://supervisor/core/api` + `$SUPERVISOR_TOKEN` — no hardcoded tokens)
+2. Click **Save**, open the **Info** tab, enable **Start on boot** & **Watchdog**, and click **Start**.
+3. Click **Open Web UI** (Ingress terminal inside Home Assistant) and run:
    ```bash
    agy
    ```
-   - Follow the sign-in prompt (open the Google login URL in your browser and paste back the code/redirect if prompted).
-   - *(Optional)* While in `agy`, run `/permissions` and allow `command(curl)` if you want smooth unattended Home Assistant control in headless mode.
-   - Exit with `/exit`.
-5. **Open Telegram and message your bot!**
-   - Send `/start` to verify connection
-   - Try *"What lights are currently on?"*
-   - Use `/new` to start a fresh conversation, `/status` to inspect the active session, or `/stop` to reset a stuck turn.
+   - Complete Google sign-in once.
+   - *(Optional)* Run `/permissions` to allow tools as desired, or choose `agy_mode: turbo` for unattended execution, then exit with `/exit`.
+4. **Open Telegram and message your bot** — send `/start` to verify!
+
+## Configuration Reference
+
+| Option | Default | Description |
+|---|---|---|
+| `telegram_bot_token` | `""` | Required `@BotFather` bot token |
+| `allowed_user_ids` | `""` | Required comma-separated authorized Telegram user IDs (first = primary owner) |
+| `agy_mode` | `"auto"` | Permission mode: `auto`, `turbo`, `accept-edits`, `plan`, `default` |
+| `agy_model` | `""` | Optional default model slug (e.g. `gemini-4-neon-low`, `gemini-4-hydrogen-low`) |
+| `agy_effort` | `""` | Optional reasoning effort (`low`, `medium`, `high`, `xhigh`; omitted for effort-suffixed or Orchestrator slugs) |
+| `enable_ha_skill` | `true` | Sync the local Home Assistant Supervisor API skill (`ha-ctl` + REST) on startup |
+| `log_level` | `"INFO"` | `DEBUG`, `INFO`, `WARNING`, `ERROR` |
+| `persona_style` | `"butler"` | `butler` (default Watari/Sebas/Sebastian steward), `neutral`, or `custom` |
+| `owner_name` | `""` | Optional owner name for DM address (`Master <Name>`); defaults to `Sir` when empty |
+| `streaming_mode` | `"auto"` | `auto` (rich draft → draft → edit), `draft`, `edit`, or `off` |
+| `rich_messages` | `"auto"` | `auto` (tables/headings/math/long replies), `on`, or `off` |
+| `show_tool_activity` | `true` | Show live tool progress inside `<tg-thinking>` / status drafts |
+| `group_mode` | `"mention"` | Group chat trigger policy: `mention` (`@bot`/reply/command), `all`, or `off` |
+| `allowed_group_ids` | `""` | Optional comma-separated negative group chat IDs (empty = any group triggered by an allowed user) |
+| `group_processing_reaction` | `"👀"` | Telegram reaction emoji set while processing a group message (e.g. `👀`, `🫡`, `🤔`, `⚡`, `""` to disable) |
+| `group_done_reaction` | `""` | Optional reaction emoji on completion (`""` clears the processing reaction) |
+| `enable_private_topics` | `true` | Enable private-chat topics & topic sidebar (via `setMySettings`) |
+| `enable_guest_mode` | `false` | Opt-in Bot API 10.0 Guest Mode (summon `@bot` without adding; authorized callers only) |
+| `enable_inline_mode` | `false` | Opt-in Inline Mode (`@bot <query>`) for authorized users |
+| `enable_business_mode` | `false` | Opt-in Telegram Business Secretary Mode |
+| `allow_bot_to_bot` | `false` | Opt-in Bot-to-Bot communication (requires `allowed_bot_ids`; includes loop guard) |
+| `allowed_bot_ids` | `""` | Comma-separated numeric bot IDs permitted when `allow_bot_to_bot: true` |
+| `auto_configure_bot_settings` | `true` | Sync bot capability flags automatically via Bot API 10.5 `setMySettings` on startup |
+| `prewarm_sessions` | `1` | Pre-warm `0`–`4` idle `agy` processes to eliminate first-turn cold start |
+| `max_live_sessions` | `4` | Max concurrent live `agy` processes (`1`–`8`; LRU eviction preserves `conversation_id`) |
+| `session_idle_timeout_min` | `60` | Evict idle `agy` subprocesses after N minutes (`5`–`1440`; resumes transparently) |
+| `memory_sync_repo` | `""` | Private GitHub repo (`owner/repo`) for bi-directional memory sync (empty = local-only) |
+| `memory_sync_token` | `""` | Fine-grained GitHub PAT scoped **only** to `memory_sync_repo` (`Contents: Read & write`) |
+| `memory_sync_branch` | `"main"` | Git branch for memory sync |
+| `memory_sync_interval_sec` | `300` | Background `git pull` interval in seconds (`30`–`3600`) |
+| `memory_dream_hour` | `4` | Local hour (`0`–`23`) for nightly idle memory consolidation (`-1` to disable) |
+| `memory_dream_model` | `"gemini-4-hydrogen-medium"` | Model used for off-peak nightly memory consolidation |
+
+## Telegram Commands
+
+- `/start`, `/help` — Welcome message and command guide
+- `/new` — Start a fresh conversation (keeps persistent memory intact) and pre-warm the next session
+- `/stop` — Cancel an active generation or reset a stuck session
+- `/status` — Show active session, model, effort, topic, latency stats, and memory summary *(ephemeral in groups)*
+- `/topic <name>` — Create a private-chat or forum topic (`/topic rename <name>`, `/topic delete`)
+- `/model [preset|slug]` — View or switch models with interactive buttons (`fast`, `balanced`, `smart`, `deep`, `max`, `orchestrator`) *(ephemeral in groups)*
+- `/effort [low|medium|high|xhigh|default]` — Adjust reasoning effort with interactive buttons *(ephemeral in groups)*
+- `/fast <prompt>` / `/deep <prompt>` — Run a one-shot turn on a fast or high-reasoning tier without changing your session default
+- `/compact [focus]` — Compact long conversation context to keep latency low
+- `/memory [search <q> | topics | sync | dream]` — Inspect, search, sync, or consolidate persistent memory *(ephemeral in groups)*
+- `/remember <fact>` — Instantly save a durable fact to persistent memory (active on the next turn)
+- `/forget <keyword>` — Remove matching entries from persistent memory
+
+## Customizing Persona (`PERSONA.md`)
+
+- **`persona_style: "butler"`** *(default)* uses the built-in Watari / Sebas Tian / Sebastian Michaelis template (automatically receives prompt updates on add-on upgrades).
+- **`persona_style: "neutral"`** switches to a clean, concise assistant without butler phrasing.
+- **`persona_style: "custom"`** seeds `/data/home/workspace/PERSONA.md` on first boot (if absent) and loads it into `.agents/rules/01-persona.md` on every startup without overwriting your edits. Edit `/data/home/workspace/PERSONA.md` anytime via the Ingress Web UI terminal and restart (or start a new turn after editing `.agents/rules/01-persona.md`).
+
+## Bi-Directional Memory Sync (Antigravity Cloud / Desktop / IDE ↔ HA Bot)
+
+Share one persistent memory ledger across your Home Assistant Telegram bot and all of your Antigravity sessions using a dedicated **private** GitHub repository:
+
+1. **Create a private GitHub repository** (e.g., `<your-username>/agy-memory`).
+   - Keep all residence-specific smart-home notes (room maps, decoupled switch quirks, always-on relays, offline devices) inside this **private** repository (e.g., `topics/home.md` or `.agents/rules/home.md`) — never in a public repo and never with access tokens.
+2. **Create a Fine-Grained GitHub PAT** at **GitHub → Settings → Developer settings → Personal access tokens → Fine-grained tokens**:
+   - **Repository access:** *Only select repositories* → select **only** `<your-username>/agy-memory`
+   - **Permissions:** *Repository permissions → Contents → Read and write*
+3. **Configure the HA Add-on:**
+   - Set `memory_sync_repo` to `<your-username>/agy-memory` and paste the PAT into `memory_sync_token`.
+   - Save and restart the add-on. The bot pulls periodically in the background and pushes debounced updates after `/remember`, `/forget`, agent memory writes, or nightly consolidation — adding **0 ms** to chat turn latency.
+4. **Link Antigravity Cloud / Projects:**
+   - In your Antigravity project settings, attach `<your-username>/agy-memory` as a GitHub resource. Antigravity automatically discovers `AGENTS.md`, `CORE.md`, `.agents/rules/`, and `.agents/skills/` from the repository.
+5. **Link Antigravity Desktop App / Local CLI / IDE:**
+   ```bash
+   git clone https://github.com/<your-username>/agy-memory.git ~/.gemini/memory
+   ```
+   Then add `@[Shared Memory](~/.gemini/memory/CORE.md)` to `~/.gemini/AGENTS.md` (and optionally register `~/.gemini/memory/.agents/rules` in `~/.gemini/config/rules.json`).
 
 ## Persistence & Security
 
-- All Antigravity credentials, settings, skills, and workspace files live in `/data/home` (persisted by HA Supervisor across add-on restarts and backups).
+- All Antigravity credentials, state, persona overrides, skills, and memory files persist in `/data/home` across restarts, upgrades, and Home Assistant backups.
 - The Web UI terminal runs strictly behind **Home Assistant Ingress** (no LAN port is exposed).
-- Telegram messages from any user ID not listed in `allowed_user_ids` are ignored.
+- Only Telegram users listed in `allowed_user_ids` can invoke the bot (including in groups, callbacks, inline queries, and guest mode).
+- `memory_sync_token` is passed via an ephemeral `0700` `GIT_ASKPASS` helper (never written to `.git/config`), and a built-in **pre-push secret scanner** blocks commits containing Telegram tokens, JWTs, GitHub PATs, API keys, or `$SUPERVISOR_TOKEN`.
