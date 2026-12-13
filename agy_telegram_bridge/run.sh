@@ -60,7 +60,11 @@ fi
 # -W enables writable terminal (required for ttyd >= 1.7.4)
 # -- stops ttyd option parsing so `bash -i` is not misparsed as `ttyd -i` (tsl0922/ttyd#1575 SIGSEGV)
 echo "[run.sh] Starting Web UI terminal (ttyd) on Ingress port 8099..."
-ttyd -W -p 8099 -t titleFixed="Antigravity CLI" -- bash -i &
+TTYD_ARGS=(-W -p 8099 -t titleFixed="Antigravity CLI")
+if [ -f /app/ttyd_index.html ]; then
+  TTYD_ARGS+=(-I /app/ttyd_index.html)
+fi
+ttyd "${TTYD_ARGS[@]}" -- bash -i &
 TTYD_PID=$!
 
 cleanup() {

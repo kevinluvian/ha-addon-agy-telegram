@@ -45,6 +45,8 @@ WORKDIR /app
 COPY bot.py /app/bot.py
 COPY run.sh /app/run.sh
 COPY home_assistant_skill.md /app/home_assistant_skill.md
-RUN chmod +x /app/bot.py /app/run.sh
+COPY build_ttyd_index.py /app/build_ttyd_index.py
+RUN chmod +x /app/bot.py /app/run.sh /app/build_ttyd_index.py \
+    && python3 /app/build_ttyd_index.py /usr/local/bin/ttyd /app/ttyd_index.html
 
 CMD ["/app/run.sh"]
