@@ -28,25 +28,66 @@ import re
 import socket
 import ssl
 import sys
+import time
 import urllib.parse
 from typing import Any
 
 DEFAULT_HA_API_URL = "http://supervisor/core/api"
+DEFAULT_STATES_LIMIT = 300
+DEFAULT_CALL_WAIT_SEC = 0.35
 
 _TOKEN_REDACT_RE = re.compile(
     r"(?:\b\d{8,12}:[A-Za-z0-9_-]{30,}\b"
     r"|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"
     r"|\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b)"
 )
+_QUERY_TOKEN_RE = re.compile(
+    r"([?&](?:access_)?token|api_key|password)=([^&\s\"'#]+)",
+    re.IGNORECASE,
+)
+_SENSITIVE_ATTR_KEYS = frozenset({
+    "access_token",
+    "token",
+    "password",
+    "api_key",
+    "secret",
+    "refresh_token",
+    "client_secret",
+})
+_SENSITIVE_ATTR_SUFFIXES = ("_token", "_password", "_secret", "_api_key")
 
 _MODE_ENTITY_RE = re.compile(r"^select\..*operation_mode", re.IGNORECASE)
 
 
 def redact_secrets(text: str, token: str = "") -> str:
     out = _TOKEN_REDACT_RE.sub("[REDACTED]", text)
+    out = _QUERY_TOKEN_RE.sub(r"\1=[REDACTED]", out)
     if token and len(token) >= 6:
         out = out.replace(token, "[REDACTED]")
     return out
+
+
+def _is_sensitive_key(key: str) -> bool:
+    low = key.lower()
+    return low in _SENSITIVE_ATTR_KEYS or low.endswith(_SENSITIVE_ATTR_SUFFIXES)
+
+
+def redact_attributes(obj: Any, token: str = "") -> Any:
+    """Recursively redact sensitive HA entity attributes (camera access_token, entity_picture ?token=, etc.)."""
+    if isinstance(obj, dict):
+        out: dict[str, Any] = {}
+        for k, v in obj.items():
+            ks = str(k)
+            if _is_sensitive_key(ks):
+                out[ks] = "[REDACTED]" if v else v
+            else:
+                out[ks] = redact_attributes(v, token)
+        return out
+    if isinstance(obj, list):
+        return [redact_attributes(item, token) for item in obj]
+    if isinstance(obj, str):
+        return redact_secrets(obj, token)
+    return obj
 
 
 class HAAPIError(RuntimeError):
@@ -128,6 +169,7 @@ class HAClient:
         *,
         expect_json: bool = True,
     ) -> Any:
+        upper_method = method.upper()
         path = f"{self.base_path}/{endpoint.lstrip('/')}" if endpoint else f"{self.base_path}/"
         headers = {
             "Authorization": f"Bearer {self.token}",
@@ -139,19 +181,34 @@ class HAClient:
             body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             headers["Content-Type"] = "application/json"
 
+        # NEVER retry non-idempotent POST requests (prevents duplicate toggle/lock/restart calls).
+        max_attempts = 2 if upper_method in ("GET", "HEAD", "OPTIONS") else 1
         last_exc: Exception | None = None
-        for attempt in range(2):
+        for attempt in range(max_attempts):
             try:
                 conn = self._connect()
-                conn.request(method.upper(), path, body=body_bytes, headers=headers)
+                conn.request(upper_method, path, body=body_bytes, headers=headers)
                 resp = conn.getresponse()
                 raw = resp.read()
                 text = raw.decode("utf-8", errors="replace")
+                if resp.status in (502, 503, 504):
+                    raise HAAPIError(
+                        resp.status,
+                        "Home Assistant Core is restarting or temporarily unavailable; retry in ~30s.",
+                    )
                 if resp.status >= 400:
                     raise HAAPIError(resp.status, redact_secrets(text.strip()[:300], self.token))
                 if not expect_json:
                     return text
-                return json.loads(text) if text.strip() else {}
+                if not text.strip():
+                    return {}
+                try:
+                    return json.loads(text)
+                except json.JSONDecodeError as exc:
+                    raise HAAPIError(
+                        resp.status,
+                        f"Unexpected non-JSON response from Home Assistant: {redact_secrets(text.strip()[:160], self.token)}",
+                    ) from exc
             except (
                 http.client.RemoteDisconnected,
                 http.client.CannotSendRequest,
@@ -161,17 +218,26 @@ class HAClient:
             ) as exc:
                 last_exc = exc
                 self.close()
-                if attempt == 0:
+                if attempt + 1 < max_attempts:
                     continue
                 raise RuntimeError(f"Connection to Home Assistant failed: {exc}") from exc
         raise RuntimeError(f"Request failed: {last_exc}")
 
 
-def _format_entity_line(st: dict[str, Any]) -> str:
+_NO_VERIFY_SERVICES = frozenset({
+    ("homeassistant", "restart"),
+    ("homeassistant", "stop"),
+    ("homeassistant", "reload_all"),
+    ("homeassistant", "reload_core_config"),
+    ("homeassistant", "reload_custom_templates"),
+})
+
+
+def _format_entity_line(st: dict[str, Any], token: str = "") -> str:
     eid = st.get("entity_id", "")
-    state = st.get("state", "")
-    attrs = st.get("attributes") or {}
-    fname = attrs.get("friendly_name", "")
+    state = redact_secrets(str(st.get("state", "")), token)
+    attrs = redact_attributes(st.get("attributes") or {}, token)
+    fname = str(attrs.get("friendly_name", ""))
 
     extras: list[str] = []
     if "brightness" in attrs and attrs["brightness"] is not None:
@@ -197,7 +263,7 @@ def _format_entity_line(st: dict[str, Any]) -> str:
 
 def _cmd_status(client: HAClient) -> str:
     res = client.request("GET", "/")
-    return json.dumps(res, ensure_ascii=False)
+    return json.dumps(redact_attributes(res, client.token), ensure_ascii=False)
 
 
 def _cmd_config(client: HAClient) -> str:
@@ -207,18 +273,33 @@ def _cmd_config(client: HAClient) -> str:
         for k in ("location_name", "version", "time_zone", "unit_system", "state")
         if k in cfg
     }
-    return json.dumps(slim, ensure_ascii=False)
+    return json.dumps(redact_attributes(slim, client.token), ensure_ascii=False)
 
 
-def _cmd_states(client: HAClient, domain: str | None = None) -> str:
+def _cmd_states(
+    client: HAClient,
+    domain: str | None = None,
+    *,
+    limit: int = DEFAULT_STATES_LIMIT,
+) -> str:
     states = client.request("GET", "/states")
     prefix = f"{domain.strip().lower()}." if domain else ""
-    lines = [
-        _format_entity_line(st)
+    lines = sorted(
+        _format_entity_line(st, client.token)
         for st in states
         if not prefix or str(st.get("entity_id", "")).lower().startswith(prefix)
-    ]
-    return "\n".join(sorted(lines)) if lines else "(no matching entities)"
+    )
+    if not lines:
+        return "(no matching entities)"
+    total = len(lines)
+    if limit > 0 and total > limit:
+        shown = lines[:limit]
+        shown.append(
+            f"... (showing {limit} of {total} entities — use 'ha-ctl search <query>' "
+            "or 'ha-ctl states <domain>' to narrow results)"
+        )
+        return "\n".join(shown)
+    return "\n".join(lines)
 
 
 def _cmd_search(client: HAClient, query: str) -> str:
@@ -232,7 +313,7 @@ def _cmd_search(client: HAClient, query: str) -> str:
         fname = str((st.get("attributes") or {}).get("friendly_name", ""))
         hay = f"{eid} {fname}".lower()
         if all(t in hay for t in terms):
-            lines.append(_format_entity_line(st))
+            lines.append(_format_entity_line(st, client.token))
     return "\n".join(sorted(lines)) if lines else "(no matching entities)"
 
 
@@ -243,9 +324,9 @@ def _cmd_get(client: HAClient, entity_id: str) -> str:
     st = client.request("GET", f"/states/{urllib.parse.quote(eid, safe='.')}")
     slim = {
         "entity_id": st.get("entity_id"),
-        "state": st.get("state"),
+        "state": redact_secrets(str(st.get("state", "")), client.token) if st.get("state") is not None else None,
         "last_changed": st.get("last_changed"),
-        "attributes": st.get("attributes", {}),
+        "attributes": redact_attributes(st.get("attributes", {}), client.token),
     }
     return json.dumps(slim, ensure_ascii=False, indent=2)
 
@@ -257,13 +338,13 @@ def _cmd_areas(client: HAClient) -> str:
         "{% endfor %}"
     )
     out = client.request("POST", "/template", {"template": template}, expect_json=False)
-    return out.strip() or "(no areas)"
+    return redact_secrets(out.strip(), client.token) or "(no areas)"
 
 
 def _cmd_modes(client: HAClient) -> str:
     states = client.request("GET", "/states")
     lines = [
-        _format_entity_line(st)
+        _format_entity_line(st, client.token)
         for st in states
         if _MODE_ENTITY_RE.match(str(st.get("entity_id", "")))
     ]
@@ -278,6 +359,9 @@ def _cmd_call(
     json_extra: str | None = None,
     *,
     return_response: bool = False,
+    wait_sec: float = DEFAULT_CALL_WAIT_SEC,
+    explicit_wait: bool = False,
+    no_verify: bool = False,
 ) -> str:
     dom = domain.strip().lower()
     svc = service.strip().lower()
@@ -286,7 +370,10 @@ def _cmd_call(
 
     payload: dict[str, Any] = {}
     if json_extra:
-        parsed = json.loads(json_extra)
+        try:
+            parsed = json.loads(json_extra)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Invalid json_extra: {exc.msg}") from exc
         if not isinstance(parsed, dict):
             raise ValueError("json_extra must be a JSON object")
         payload.update(parsed)
@@ -312,21 +399,42 @@ def _cmd_call(
     service_resp = client.request("POST", endpoint, payload)
 
     if return_response:
-        return json.dumps(service_resp, ensure_ascii=False, indent=2)
+        return json.dumps(redact_attributes(service_resp, client.token), ensure_ascii=False, indent=2)
+
+    if no_verify or (dom, svc) in _NO_VERIFY_SERVICES:
+        return f"OK {dom}.{svc}"
+
+    # Map any already-updated entity states returned directly by Home Assistant's service response
+    resp_states: dict[str, dict[str, Any]] = {}
+    if isinstance(service_resp, list):
+        for item in service_resp:
+            if isinstance(item, dict) and item.get("entity_id"):
+                resp_states[str(item["entity_id"])] = item
+
+    # Wait briefly before reading back state if explicit --wait was given, OR if any target entity
+    # was not returned directly in service_resp (typical for async Zigbee/Z-Wave/Wi-Fi devices).
+    targets_to_verify = target_entities[:5]
+    if targets_to_verify and wait_sec > 0:
+        missing = [e for e in targets_to_verify if e not in resp_states]
+        if explicit_wait or missing or not resp_states:
+            time.sleep(wait_sec)
 
     # Verify updated entity states on the SAME persistent HTTP keep-alive connection!
     verified_lines: list[str] = []
-    for eid in target_entities[:5]:
+    for eid in targets_to_verify:
         try:
             st = client.request("GET", f"/states/{urllib.parse.quote(eid, safe='.')}")
-            verified_lines.append(_format_entity_line(st))
+            verified_lines.append(_format_entity_line(st, client.token))
         except Exception as exc:
-            verified_lines.append(f"{eid}\t(verify failed: {exc})")
+            if eid in resp_states:
+                verified_lines.append(_format_entity_line(resp_states[eid], client.token))
+            else:
+                verified_lines.append(f"{eid}\t(verify failed: {redact_secrets(str(exc), client.token)})")
 
     if verified_lines:
         return f"OK {dom}.{svc}\n" + "\n".join(verified_lines)
-    if isinstance(service_resp, list) and service_resp:
-        changed = [_format_entity_line(st) for st in service_resp[:5] if isinstance(st, dict)]
+    if resp_states:
+        changed = [_format_entity_line(st, client.token) for st in list(resp_states.values())[:5]]
         if changed:
             return f"OK {dom}.{svc}\n" + "\n".join(changed)
     return f"OK {dom}.{svc}"
@@ -365,12 +473,12 @@ def _usage() -> str:
         "Commands:\n"
         "  status\n"
         "  config\n"
-        "  states [domain]\n"
+        "  states [domain] [--limit N]\n"
         "  search <query...>\n"
         "  get <entity_id>\n"
         "  areas\n"
         "  modes\n"
-        "  call <domain> <service> <entity_id|-> [json_extra] [--return-response]\n"
+        "  call <domain> <service> <entity_id|-> [json_extra] [--wait SEC|--no-wait] [--no-verify] [--return-response]\n"
         "  services <domain>\n"
         "  errors [lines]\n"
     )
@@ -396,7 +504,31 @@ def run_cli(
             elif cmd == "config":
                 out = _cmd_config(client)
             elif cmd == "states":
-                out = _cmd_states(client, rest[0] if rest else None)
+                domain_arg: str | None = None
+                limit_val = DEFAULT_STATES_LIMIT
+                i = 0
+                while i < len(rest):
+                    arg = rest[i]
+                    if arg == "--limit":
+                        if i + 1 >= len(rest):
+                            return (2, "", "Usage: ha-ctl states [domain] [--limit N]\n")
+                        try:
+                            limit_val = max(0, int(rest[i + 1]))
+                        except ValueError:
+                            return (2, "", "Usage: ha-ctl states [domain] [--limit N]\n")
+                        i += 2
+                    elif arg.startswith("--limit="):
+                        try:
+                            limit_val = max(0, int(arg.split("=", 1)[1]))
+                        except ValueError:
+                            return (2, "", "Usage: ha-ctl states [domain] [--limit N]\n")
+                        i += 1
+                    elif domain_arg is None and not arg.startswith("--"):
+                        domain_arg = arg
+                        i += 1
+                    else:
+                        return (2, "", "Usage: ha-ctl states [domain] [--limit N]\n")
+                out = _cmd_states(client, domain_arg, limit=limit_val)
             elif cmd == "search":
                 if not rest:
                     return (2, "", "Usage: ha-ctl search <query...>\n")
@@ -411,17 +543,47 @@ def run_cli(
                 out = _cmd_modes(client)
             elif cmd == "call":
                 return_response = False
+                no_verify = False
+                wait_sec = DEFAULT_CALL_WAIT_SEC
+                explicit_wait = False
                 pos: list[str] = []
-                for arg in rest:
+                i = 0
+                while i < len(rest):
+                    arg = rest[i]
                     if arg == "--return-response":
                         return_response = True
+                        i += 1
+                    elif arg == "--no-wait":
+                        wait_sec = 0.0
+                        explicit_wait = True
+                        i += 1
+                    elif arg == "--no-verify":
+                        no_verify = True
+                        i += 1
+                    elif arg == "--wait":
+                        if i + 1 >= len(rest):
+                            return (2, "", "Usage: ha-ctl call <domain> <service> <entity_id|-> [json_extra] [--wait SEC|--no-wait] [--no-verify] [--return-response]\n")
+                        try:
+                            wait_sec = max(0.0, min(10.0, float(rest[i + 1])))
+                        except ValueError:
+                            return (2, "", "Usage: --wait must be a number of seconds (0..10)\n")
+                        explicit_wait = True
+                        i += 2
+                    elif arg.startswith("--wait="):
+                        try:
+                            wait_sec = max(0.0, min(10.0, float(arg.split("=", 1)[1])))
+                        except ValueError:
+                            return (2, "", "Usage: --wait must be a number of seconds (0..10)\n")
+                        explicit_wait = True
+                        i += 1
                     else:
                         pos.append(arg)
+                        i += 1
                 if len(pos) < 3 or len(pos) > 4:
                     return (
                         2,
                         "",
-                        "Usage: ha-ctl call <domain> <service> <entity_id|-> [json_extra] [--return-response]\n",
+                        "Usage: ha-ctl call <domain> <service> <entity_id|-> [json_extra] [--wait SEC|--no-wait] [--no-verify] [--return-response]\n",
                     )
                 out = _cmd_call(
                     client,
@@ -430,13 +592,24 @@ def run_cli(
                     pos[2],
                     pos[3] if len(pos) == 4 else None,
                     return_response=return_response,
+                    wait_sec=wait_sec,
+                    explicit_wait=explicit_wait,
+                    no_verify=no_verify,
                 )
             elif cmd == "services":
                 if len(rest) != 1:
                     return (2, "", "Usage: ha-ctl services <domain>\n")
                 out = _cmd_services(client, rest[0])
             elif cmd == "errors":
-                n = int(rest[0]) if rest else 40
+                if len(rest) > 1:
+                    return (2, "", "Usage: ha-ctl errors [lines]\n")
+                if rest:
+                    try:
+                        n = int(rest[0])
+                    except ValueError:
+                        return (2, "", "Usage: ha-ctl errors [lines]\n")
+                else:
+                    n = 40
                 out = _cmd_errors(client, n)
             else:
                 return (2, "", f"Unknown command: {cmd}\n{_usage()}")

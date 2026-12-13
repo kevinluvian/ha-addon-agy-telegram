@@ -10,6 +10,7 @@ Zero third-party dependencies (Python 3.11+ stdlib only).
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -20,6 +21,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import urllib.parse
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Awaitable, Callable
@@ -189,11 +191,14 @@ class SessionStateStore:
             "updated_at": time.time(),
             "sessions": self._sessions,
         }
-        _atomic_write_text(
-            self.path,
-            json.dumps(payload, indent=2, sort_keys=True) + "\n",
-            mode=0o600,
-        )
+        try:
+            _atomic_write_text(
+                self.path,
+                json.dumps(payload, indent=2, sort_keys=True) + "\n",
+                mode=0o600,
+            )
+        except OSError as exc:
+            log.warning("Failed to persist session state to %s (%s); keeping in-memory state", self.path, exc)
 
     def get(self, key: str) -> dict[str, Any] | None:
         with self._lock:
@@ -288,18 +293,55 @@ class SessionStateStore:
             return best_key
 
 
-def _normalize_repo_url(repo: str) -> str:
+_GENERIC_URL_USERNAMES = frozenset({"git", "x-access-token", "oauth2", "token", "user", "bot", "botuser"})
+
+
+def _normalize_repo_url(repo: str) -> tuple[str, list[str], bool]:
+    """Normalize repo specifier to a clean URL without embedded credentials.
+
+    Returns (clean_url, stripped_secrets, had_userinfo).
+    """
     r = (repo or "").strip()
     if not r:
-        return ""
-    if r.startswith(("https://", "http://", "ssh://", "git@", "file://", "/")):
-        return r
+        return ("", [], False)
+    if r.startswith(("https://", "http://")):
+        parsed = urllib.parse.urlsplit(r)
+        if parsed.username is not None or parsed.password is not None:
+            log.warning(
+                "Stripped embedded credentials from memory_sync_repo URL; "
+                "use memory_sync_token option instead."
+            )
+            host = parsed.hostname or ""
+            if ":" in host and not host.startswith("["):
+                host = f"[{host}]"
+            netloc = f"{host}:{parsed.port}" if parsed.port else host
+            clean = urllib.parse.urlunsplit((parsed.scheme, netloc, parsed.path, parsed.query, parsed.fragment))
+            stripped: list[str] = []
+            if parsed.password:
+                stripped.append(parsed.password)
+                unq = urllib.parse.unquote(parsed.password)
+                if unq and unq != parsed.password:
+                    stripped.append(unq)
+            if parsed.username:
+                unq_u = urllib.parse.unquote(parsed.username)
+                # Username-only URLs (https://<PAT>@github.com/u/r.git) or non-generic usernames carry tokens
+                if parsed.password is None or unq_u.lower() not in _GENERIC_URL_USERNAMES:
+                    if unq_u.lower() not in _GENERIC_URL_USERNAMES:
+                        stripped.append(parsed.username)
+                        if unq_u and unq_u != parsed.username:
+                            stripped.append(unq_u)
+            return (clean, list(dict.fromkeys(stripped)), True)
+        return (r, [], False)
+    if r.startswith(("ssh://", "git@", "file://", "/")):
+        return (r, [], False)
     r = r.removesuffix(".git").strip("/")
-    return f"https://github.com/{r}.git"
+    return (f"https://github.com/{r}.git", [], False)
 
 
 class MemoryManager:
     """Manages local persistent memory, secret scanning, git sync, and nightly consolidation."""
+
+    STALE_INDEX_LOCK_SEC: float = 60.0
 
     def __init__(
         self,
@@ -312,16 +354,20 @@ class MemoryManager:
         dream_hour: int = 4,
         dream_model: str = "gemini-4-hydrogen-medium",
         extra_secrets: list[str] | None = None,
+        agy_mode: str | None = None,
     ) -> None:
         self.memory_dir = Path(memory_dir).expanduser().resolve()
         self.protocol_template = Path(protocol_template) if protocol_template else None
-        self.repo = (repo or "").strip()
-        self.repo_url = _normalize_repo_url(self.repo)
+        self.repo_url, stripped_creds, had_userinfo = _normalize_repo_url(repo)
+        self.repo = self.repo_url if had_userinfo else (repo or "").strip()
         self.token = (token or "").strip()
         self.branch = (branch or "main").strip() or "main"
         self.sync_interval_sec = max(30, int(sync_interval_sec))
         self.dream_hour = int(dream_hour)
         self.dream_model = (dream_model or "gemini-4-hydrogen-medium").strip()
+        self.agy_mode = (
+            agy_mode if agy_mode is not None else os.environ.get("AGY_MODE", "turbo")
+        ).strip().lower() or "turbo"
 
         collected_secrets: list[str] = []
         if extra_secrets:
@@ -332,6 +378,8 @@ class MemoryManager:
                 collected_secrets.append(val)
         if self.token:
             collected_secrets.append(self.token)
+        if stripped_creds:
+            collected_secrets.extend(stripped_creds)
         self._extra_secrets: list[str] = list(dict.fromkeys(collected_secrets))
 
         self._git_lock = threading.RLock()
@@ -349,8 +397,13 @@ class MemoryManager:
         self._stop_event: asyncio.Event | None = None
         self._on_alert: Callable[[str], Awaitable[None] | None] | None = None
         self._is_busy: Callable[[], bool] | None = None
+        self._dreaming: bool = False
         self._last_dream_date: str = ""
         self._last_maintenance_ts: float = 0.0
+        self._last_alert_hash: str = ""
+        self._last_alert_ts: float = 0.0
+        self._consecutive_sync_failures: int = 0
+        self._next_retry_ts: float = 0.0
 
     @property
     def sync_enabled(self) -> bool:
@@ -543,7 +596,7 @@ class MemoryManager:
                 _atomic_write_text(migrated, existing + "\n".join(unique_lines) + "\n")
 
     def _attach_or_clone_remote(self) -> None:
-        """Clone configured remote repo into memory_dir while preserving pre-existing local files."""
+        """Clone configured remote repo into memory_dir while preserving pre-existing local files safely."""
         if not self.sync_enabled:
             return
 
@@ -561,6 +614,7 @@ class MemoryManager:
         parent = self.memory_dir.parent
         parent.mkdir(parents=True, exist_ok=True)
         clone_tmp = Path(tempfile.mkdtemp(prefix=".memory-clone-", dir=str(parent)))
+        backup_dir: Path | None = None
         try:
             res = self._run_git(
                 ["clone", "--branch", self.branch, "--single-branch", self.repo_url, str(clone_tmp)],
@@ -580,12 +634,26 @@ class MemoryManager:
                 # Ensure desired branch name on empty repo
                 self._run_git(["checkout", "-B", self.branch], cwd=clone_tmp)
 
-            # Move cloned repo contents into memory_dir cleanly
+            # Crash-safe swap: rename existing memory_dir to a sibling backup before moving clone in;
+            # restore backup automatically if the move or merge fails.
             if self.memory_dir.exists():
-                shutil.rmtree(self.memory_dir)
-            shutil.move(str(clone_tmp), str(self.memory_dir))
-            self._run_git(["config", "pull.rebase", "true"])
-            self._merge_preserved_local_files(snapshot)
+                backup_dir = parent / f".memory-bak-{int(time.time())}-{os.getpid()}"
+                os.replace(self.memory_dir, backup_dir)
+            try:
+                shutil.move(str(clone_tmp), str(self.memory_dir))
+                self._run_git(["config", "pull.rebase", "true"])
+                self._merge_preserved_local_files(snapshot)
+            except BaseException:
+                if self.memory_dir.exists():
+                    shutil.rmtree(self.memory_dir, ignore_errors=True)
+                if backup_dir is not None and backup_dir.exists():
+                    os.replace(backup_dir, self.memory_dir)
+                raise
+
+            if backup_dir is not None and backup_dir.exists():
+                shutil.rmtree(backup_dir, ignore_errors=True)
+                backup_dir = None
+
             self.last_sync_status = "cloned"
             self.last_sync_ts = time.time()
         finally:
@@ -619,6 +687,25 @@ class MemoryManager:
     # Instant zero-LLM memory operations
     # ------------------------------------------------------------------
 
+    _BULLET_PREFIX_RE = re.compile(r"^[-*]\s+(?:\[\d{4}-\d{2}-\d{2}(?:\s+[^\]]+)?\]\s+)?")
+    _TABLE_SEP_RE = re.compile(r"^[\s|:-]+$")
+
+    @classmethod
+    def _normalize_bullet_body(cls, line: str) -> str:
+        stripped = line.strip()
+        body = cls._BULLET_PREFIX_RE.sub("", stripped)
+        return " ".join(body.lower().split())
+
+    @classmethod
+    def _has_exact_bullet(cls, text: str, normalized_fact: str) -> bool:
+        for ln in text.splitlines():
+            s = ln.strip()
+            if not s or s.startswith(("#", "<!--", "|")):
+                continue
+            if s.startswith(("- ", "* ")) and cls._normalize_bullet_body(s) == normalized_fact:
+                return True
+        return False
+
     def _current_inbox_path(self, now: datetime | None = None) -> Path:
         dt = now or datetime.now()
         return self.inbox_dir / f"ha-bot-{dt.strftime('%Y-%m')}.md"
@@ -647,28 +734,30 @@ class MemoryManager:
                 "Credentials and tokens must never be stored in memory."
             )
 
+        norm_fact = " ".join(cleaned.lower().split())
+
         with self._git_lock:
             self._ensure_scaffold_files()
             now = datetime.now()
             date_str = now.strftime("%Y-%m-%d")
             bullet = f"- [{date_str}] {cleaned}\n"
 
-            # 1. Always append to conflict-free monthly inbox
+            # 1. Always append to conflict-free monthly inbox (exact normalized bullet dedup)
             inbox_path = self._current_inbox_path(now)
             if inbox_path.exists():
                 inbox_text = inbox_path.read_text(encoding="utf-8", errors="replace")
             else:
                 inbox_text = f"# HA Bot Memory Inbox ({now.strftime('%Y-%m')})\n\n"
-            if cleaned.lower() not in inbox_text.lower():
+            if not self._has_exact_bullet(inbox_text, norm_fact):
                 sep = "" if inbox_text.endswith("\n") or not inbox_text else "\n"
                 _atomic_write_text(inbox_path, inbox_text + sep + bullet)
 
-            # 2. Also add to CORE.md if under soft cap (2800 B) and not already present
+            # 2. Also add to CORE.md if under soft cap (2800 B) and exact bullet not already present
             core_text = self.core_path.read_text(encoding="utf-8", errors="replace")
             core_bytes = len(core_text.encode("utf-8"))
             bullet_bytes = len(bullet.encode("utf-8"))
 
-            if cleaned.lower() in core_text.lower():
+            if self._has_exact_bullet(core_text, norm_fact):
                 self._maybe_schedule_push("remember")
                 return f"Already in core memory ({core_bytes} / {CORE_HARD_LIMIT_BYTES} B)."
 
@@ -699,22 +788,44 @@ class MemoryManager:
                 f"({core_bytes} / {CORE_HARD_LIMIT_BYTES} B) and will consolidate on next /memory dream."
             )
 
-    def forget(self, keyword: str) -> tuple[int, list[str]]:
-        """Case-insensitively remove matching non-heading lines from CORE.md, inbox/, and topics/."""
+    def forget(
+        self,
+        keyword: str,
+        *,
+        dry_run: bool = False,
+        force: bool = False,
+        include_archive: bool = True,
+    ) -> tuple[int, list[str]]:
+        """Case-insensitively match/remove lines containing literal `keyword` from memory files.
+
+        Safety rules:
+        - Keywords shorter than 3 chars are refused on real deletion unless `force=True`
+          (previews via `dry_run=True` still list matches so callers can prompt confirmation).
+        - Protects headings, HTML comments, and Markdown table header/row/separator lines.
+        - In `topics/*.md`, only bullet lines (`- ` / `* `) are eligible so reference tables/prose stay safe.
+        - Also scans `archive/*.md` when `include_archive=True`.
+        """
         needle = (keyword or "").strip().lower()
         if not needle:
             return (0, [])
+        if len(needle) < 3 and not force and not dry_run:
+            return (0, [])
 
-        removed: list[str] = []
+        matched: list[str] = []
         with self._git_lock:
             self._ensure_scaffold_files()
-            targets: list[Path] = []
+            targets: list[tuple[Path, bool]] = []  # (path, bullets_only)
             if self.core_path.exists():
-                targets.append(self.core_path)
-            targets.extend(sorted(self.inbox_dir.glob("*.md")))
-            targets.extend(sorted(self.topics_dir.glob("*.md")))
+                targets.append((self.core_path, False))
+            for p in sorted(self.inbox_dir.glob("*.md")):
+                targets.append((p, False))
+            for p in sorted(self.topics_dir.glob("*.md")):
+                targets.append((p, True))
+            if include_archive and self.archive_dir.exists():
+                for p in sorted(self.archive_dir.glob("*.md")):
+                    targets.append((p, False))
 
-            for path in targets:
+            for path, bullets_only in targets:
                 try:
                     lines = path.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
                 except OSError:
@@ -728,19 +839,22 @@ class MemoryManager:
                         not stripped
                         or stripped.startswith("#")
                         or stripped.startswith("<!--")
-                        or stripped.endswith("-->")
+                        or (stripped.endswith("-->") and not stripped.startswith(("- ", "* ")))
+                        or stripped.startswith("|")
+                        or bool(self._TABLE_SEP_RE.match(stripped))
+                        or (bullets_only and not stripped.startswith(("- ", "* ")))
                     )
                     if not is_protected and needle in stripped.lower():
-                        removed.append(f"{rel}: {stripped}")
+                        matched.append(f"{rel}: {stripped}")
                         changed = True
                     else:
                         kept.append(line)
-                if changed:
+                if changed and not dry_run:
                     _atomic_write_text(path, "".join(kept))
 
-        if removed:
+        if matched and not dry_run:
             self._maybe_schedule_push("forget")
-        return (len(removed), removed)
+        return (len(matched), matched)
 
     def list_topics(self) -> list[str]:
         if not self.topics_dir.exists():
@@ -874,74 +988,162 @@ class MemoryManager:
         )
         return scan_for_secrets(added_lines, self._extra_secrets)
 
+    def _recover_interrupted_git_state(self) -> None:
+        """Clean stale .git/index.lock (>60s) and abort interrupted rebase/merge/cherry-pick states."""
+        git_dir = self.memory_dir / ".git"
+        if not git_dir.is_dir():
+            return
+
+        index_lock = git_dir / "index.lock"
+        if index_lock.exists():
+            try:
+                age = time.time() - index_lock.stat().st_mtime
+                if age >= self.STALE_INDEX_LOCK_SEC:
+                    index_lock.unlink(missing_ok=True)
+                    log.warning("Removed stale git index.lock (age=%.1fs)", age)
+            except OSError as exc:
+                log.warning("Could not inspect/remove git index.lock: %s", exc)
+
+        if (git_dir / "rebase-merge").exists() or (git_dir / "rebase-apply").exists():
+            log.warning("Detected interrupted git rebase in %s; aborting cleanly", self.memory_dir)
+            self._run_git(["rebase", "--abort"])
+        if (git_dir / "MERGE_HEAD").exists():
+            log.warning("Detected interrupted git merge in %s; aborting cleanly", self.memory_dir)
+            self._run_git(["merge", "--abort"])
+        if (git_dir / "CHERRY_PICK_HEAD").exists():
+            log.warning("Detected interrupted git cherry-pick in %s; aborting cleanly", self.memory_dir)
+            self._run_git(["cherry-pick", "--abort"])
+
+    def _find_conflict_markers_in_dirty_files(self) -> list[str]:
+        """Return relative paths of dirty/untracked files containing raw git conflict markers."""
+        status = self._run_git(["status", "--porcelain", "-uall"])
+        if status.returncode != 0:
+            return []
+        marked: list[str] = []
+        for line in status.stdout.splitlines():
+            if len(line) < 4:
+                continue
+            rel = line[3:].strip()
+            if " -> " in rel:
+                rel = rel.split(" -> ", 1)[1].strip()
+            rel = rel.strip('"')
+            path = self.memory_dir / rel
+            if not path.is_file():
+                continue
+            try:
+                content = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            if _CONFLICT_MARKER_RE.search(content):
+                marked.append(rel)
+        return marked
+
     def _resolve_merge_conflicts_safely(self) -> list[str]:
-        """Resolve any unmerged files by keeping local clean version and saving remote side to inbox/."""
+        """Resolve unmerged files (including modify/delete) keeping local clean and saving remote side to inbox/."""
         unmerged = self._run_git(["diff", "--name-only", "--diff-filter=U"])
         conflict_files = [ln.strip() for ln in unmerged.stdout.splitlines() if ln.strip()]
         saved_notes: list[str] = []
         ts = datetime.now().strftime("%Y%m%d-%H%M%S")
 
         for rel in conflict_files:
-            # Capture stage :3 (theirs / remote) before checking out --ours
+            ours = self._run_git(["show", f":2:{rel}"])
             theirs = self._run_git(["show", f":3:{rel}"])
+            has_ours = ours.returncode == 0
+            has_theirs = theirs.returncode == 0
+
             safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", rel).strip("_")
             note_name = f"conflict-{ts}-{safe_stem}.md"
             note_path = self.inbox_dir / note_name
             self.inbox_dir.mkdir(parents=True, exist_ok=True)
-            remote_body = theirs.stdout if theirs.returncode == 0 else "(unable to extract remote version)"
+
+            if has_theirs:
+                remote_body = theirs.stdout
+                note_desc = "Local state was kept clean; remote version preserved below for review/consolidation."
+            else:
+                remote_body = "(file was deleted on remote while modified locally)"
+                note_desc = "Local modified version was kept; remote deletion recorded below."
+
             _atomic_write_text(
                 note_path,
                 f"# Sync Conflict Backup ({ts})\n\n"
                 f"Conflicting file: `{rel}`\n"
-                f"Local version was kept clean; remote version preserved below for review/consolidation.\n\n"
+                f"{note_desc}\n\n"
                 f"```markdown\n{remote_body.rstrip()}\n```\n",
             )
             saved_notes.append(f"inbox/{note_name}")
 
-            # Restore clean local version without conflict markers
-            self._run_git(["checkout", "--ours", "--", rel])
-            self._run_git(["add", "--", rel])
-            self._run_git(["add", "--", f"inbox/{note_name}"])
+            if has_ours:
+                # Keep local clean content without conflict markers
+                self._run_git(["checkout", "--ours", "--", rel])
+                target = self.memory_dir / rel
+                if target.is_file():
+                    txt = target.read_text(encoding="utf-8", errors="replace")
+                    if _CONFLICT_MARKER_RE.search(txt):
+                        cleaned = "\n".join(
+                            ln for ln in txt.splitlines() if not _CONFLICT_MARKER_RE.match(ln)
+                        ) + "\n"
+                        _atomic_write_text(target, cleaned)
+                self._run_git(["add", "--", rel])
+            else:
+                # Modify/delete conflict where local deleted the file and remote modified it:
+                # remote content is preserved in inbox/conflict-*.md; finalize local deletion cleanly.
+                self._run_git(["rm", "-f", "--", rel])
 
-            # Belt-and-suspenders check: ensure no stray conflict markers remain
-            target = self.memory_dir / rel
-            if target.is_file():
-                txt = target.read_text(encoding="utf-8", errors="replace")
-                if _CONFLICT_MARKER_RE.search(txt):
-                    cleaned = "\n".join(
-                        ln for ln in txt.splitlines() if not _CONFLICT_MARKER_RE.match(ln)
-                    ) + "\n"
-                    _atomic_write_text(target, cleaned)
-                    self._run_git(["add", "--", rel])
+            self._run_git(["add", "--", f"inbox/{note_name}"])
 
         return saved_notes
 
-    def _sync_now_sync(self, reason: str = "manual") -> tuple[str, str | None]:
+    def _record_sync_failure(self) -> None:
+        self._consecutive_sync_failures += 1
+        backoff = min(self.sync_interval_sec * 4, 30 * (2 ** min(self._consecutive_sync_failures - 1, 5)))
+        self._next_retry_ts = time.time() + backoff
+
+    def _reset_sync_failures(self) -> None:
+        self._consecutive_sync_failures = 0
+        self._next_retry_ts = 0.0
+
+    def _sync_now_sync(self, reason: str = "manual") -> tuple[str, str | None, str | None]:
         """Execute full conflict-safe pull/commit/push synchronously under _git_lock.
 
-        Returns (status_message, optional_alert_message).
+        Returns (status_message, optional_alert_message, optional_alert_hash).
         """
         if not self.sync_enabled:
             self.last_sync_status = "disabled"
-            return ("Git memory sync is disabled (no repository configured).", None)
+            return ("Git memory sync is disabled (no repository configured).", None, None)
 
         with self._git_lock:
             self._ensure_scaffold_files()
             if not self._has_git_repo():
                 self._attach_or_clone_remote()
                 if not self._has_git_repo():
-                    return (f"Sync skipped: {self.last_sync_status}", None)
+                    self._record_sync_failure()
+                    return (f"Sync skipped: {self.last_sync_status}", None, None)
+
+            # 0. Recover from stale index.lock or crashed/interrupted rebase/merge before touching git
+            self._recover_interrupted_git_state()
 
             # 1. Pre-commit secret scan on all dirty/untracked files
             bad_files, hit_labels = self._scan_dirty_files_for_secrets()
             if hit_labels:
+                alert_hash = hashlib.sha256(
+                    ("dirty:" + ",".join(sorted(hit_labels)) + "|" + ",".join(sorted(bad_files))).encode("utf-8")
+                ).hexdigest()
                 msg = (
                     f"BLOCKED sync: potential secret ({', '.join(hit_labels)}) "
-                    f"found in {', '.join(bad_files)}. Remove secret before syncing."
+                    f"found in {', '.join(bad_files)}. "
+                    "Use /forget <keyword> or edit the file to remove it."
                 )
                 self.last_sync_status = msg
                 log.warning(msg)
-                return (msg, msg)
+                return (msg, msg, alert_hash)
+
+            # 1b. Never commit raw conflict markers left behind in working tree
+            marked_files = self._find_conflict_markers_in_dirty_files()
+            if marked_files:
+                msg = f"BLOCKED sync: unresolved conflict markers found in {', '.join(marked_files)}."
+                self.last_sync_status = msg
+                log.warning(msg)
+                return (msg, None, None)
 
             # 2. Commit local edits cleanly BEFORE fetching/rebasing (prevents stash loss)
             dirty = self._run_git(["status", "--porcelain"]).stdout.strip()
@@ -967,8 +1169,9 @@ class MemoryManager:
                 err = _sanitize_text((fetch_res.stderr or fetch_res.stdout).strip(), self._extra_secrets)
                 # Empty remote repo doesn't have branch yet — allow initial push
                 if "couldn't find remote ref" not in err.lower():
+                    self._record_sync_failure()
                     self.last_sync_status = f"fetch failed: {err[:140]}"
-                    return (f"Sync fetch failed: {err[:200]}", None)
+                    return (f"Sync fetch failed: {err[:200]}", None, None)
 
             # 4. Integrate remote changes cleanly (rebase first; fallback to conflict-safe merge)
             conflict_backups: list[str] = []
@@ -987,22 +1190,28 @@ class MemoryManager:
                         if rebase_res.returncode != 0:
                             # Abort rebase and fall back to merge + conflict backup
                             self._run_git(["rebase", "--abort"])
-                            merge_res = self._run_git(
-                                ["merge", "--no-edit", "--allow-unrelated-histories", remote_ref]
-                            )
-                            if merge_res.returncode != 0:
-                                conflict_backups = self._resolve_merge_conflicts_safely()
-                                if not conflict_backups:
-                                    self._run_git(["merge", "--abort"])
-                                    err = _sanitize_text(
-                                        (merge_res.stderr or merge_res.stdout).strip(), self._extra_secrets
-                                    )
-                                    self.last_sync_status = f"merge failed: {err[:140]}"
-                                    return (f"Sync merge failed: {err[:200]}", None)
-                                self._run_git(
-                                    ["commit", "--no-edit", "-m", f"memory(ha-bot): merge remote ({reason})"],
-                                    check=True,
+                            try:
+                                merge_res = self._run_git(
+                                    ["merge", "--no-edit", "--allow-unrelated-histories", remote_ref]
                                 )
+                                if merge_res.returncode != 0:
+                                    conflict_backups = self._resolve_merge_conflicts_safely()
+                                    if not conflict_backups:
+                                        self._run_git(["merge", "--abort"])
+                                        err = _sanitize_text(
+                                            (merge_res.stderr or merge_res.stdout).strip(), self._extra_secrets
+                                        )
+                                        self.last_sync_status = f"merge failed: {err[:140]}"
+                                        return (f"Sync merge failed: {err[:200]}", None, None)
+                                    self._run_git(
+                                        ["commit", "--no-edit", "-m", f"memory(ha-bot): merge remote ({reason})"],
+                                        check=True,
+                                    )
+                            except Exception as exc:
+                                self._run_git(["merge", "--abort"])
+                                err = _sanitize_text(str(exc), self._extra_secrets)
+                                self.last_sync_status = f"merge failed: {err[:140]}"
+                                return (f"Sync merge failed: {err[:200]}", None, None)
 
             # 5. Check if we are ahead of remote and push
             head_exists = self._run_git(["rev-parse", "--verify", "HEAD"]).returncode == 0
@@ -1017,23 +1226,33 @@ class MemoryManager:
 
             pushed = False
             if need_push:
-                # Final secret check on outgoing commits before pushing
+                # Final secret check on ALL outgoing commits before pushing
                 diff_hits = self._scan_unpushed_diff_for_secrets(remote_ref)
                 if diff_hits:
+                    head_sha = self._run_git(["rev-parse", "HEAD"]).stdout.strip()
+                    alert_hash = hashlib.sha256(
+                        ("push:" + head_sha + "|" + ",".join(sorted(diff_hits))).encode("utf-8")
+                    ).hexdigest()
                     msg = (
                         f"BLOCKED push: outgoing git diff contains potential secret "
-                        f"({', '.join(diff_hits)})."
+                        f"({', '.join(diff_hits)}). Rewrite or remove the secret commit before syncing."
                     )
                     self.last_sync_status = msg
                     log.warning(msg)
-                    return (msg, msg)
+                    return (msg, msg, alert_hash)
 
                 push_res = self._run_git(["push", "-u", "origin", f"HEAD:{self.branch}"], timeout=45)
                 if push_res.returncode != 0:
+                    self._record_sync_failure()
                     err = _sanitize_text((push_res.stderr or push_res.stdout).strip(), self._extra_secrets)
                     self.last_sync_status = f"push failed: {err[:140]}"
-                    return (f"Sync push failed: {err[:200]}", None)
+                    return (f"Sync push failed: {err[:200]}", None, None)
                 pushed = True
+
+            # Clean sync succeeded: clear failure backoff & reset alert dedupe so future incidents alert again
+            self._reset_sync_failures()
+            self._last_alert_hash = ""
+            self._last_alert_ts = 0.0
 
             self._refresh_head_commit()
             self.last_sync_ts = time.time()
@@ -1047,20 +1266,27 @@ class MemoryManager:
                 parts.append(f"preserved conflict(s) in {', '.join(conflict_backups)}")
             if not parts:
                 self.last_sync_status = "up to date"
-                return (f"Memory already up to date ({self.last_commit or 'empty'}).", None)
+                return (f"Memory already up to date ({self.last_commit or 'empty'}).", None, None)
 
             summary = ", ".join(parts)
             self.last_sync_status = f"ok ({summary})"
-            return (f"Memory synced ({summary}) @ {self.last_commit}.", None)
+            return (f"Memory synced ({summary}) @ {self.last_commit}.", None, None)
 
     def _get_async_lock(self) -> asyncio.Lock:
         if self._sync_async_lock is None:
             self._sync_async_lock = asyncio.Lock()
         return self._sync_async_lock
 
-    async def _emit_alert(self, msg: str) -> None:
+    async def _emit_alert(self, msg: str, alert_hash: str | None = None) -> None:
         if self._on_alert is None:
             return
+        now = time.time()
+        key = alert_hash or hashlib.sha256(msg.encode("utf-8")).hexdigest()
+        if key == self._last_alert_hash and (now - self._last_alert_ts) < 86400.0:
+            log.debug("Suppressing duplicate memory sync alert (already notified)")
+            return
+        self._last_alert_hash = key
+        self._last_alert_ts = now
         try:
             res = self._on_alert(msg)
             if asyncio.iscoroutine(res):
@@ -1073,9 +1299,9 @@ class MemoryManager:
         self._loop = asyncio.get_running_loop()
         lock = self._get_async_lock()
         async with lock:
-            status_msg, alert_msg = await asyncio.to_thread(self._sync_now_sync, reason)
+            status_msg, alert_msg, alert_hash = await asyncio.to_thread(self._sync_now_sync, reason)
         if alert_msg:
-            await self._emit_alert(alert_msg)
+            await self._emit_alert(alert_msg, alert_hash)
         return status_msg
 
     def _is_dirty_sync(self) -> bool:
@@ -1102,6 +1328,9 @@ class MemoryManager:
         async def _debounced() -> None:
             try:
                 await asyncio.sleep(max(0.0, delay_sec))
+                if self._dreaming:
+                    log.debug("[memory-sync] deferring debounced push while dream is active")
+                    return
                 dirty = await asyncio.to_thread(self._is_dirty_sync)
                 if not dirty:
                     return
@@ -1139,9 +1368,20 @@ class MemoryManager:
         env.pop("MEMORY_SYNC_TOKEN", None)
         return env
 
+    def _dream_mode_args(self) -> list[str]:
+        mode = (self.agy_mode or "turbo").strip().lower()
+        if mode in ("turbo", "always-proceed"):
+            return ["--dangerously-skip-permissions"]
+        if mode and mode != "default":
+            return ["--mode", mode]
+        return []
+
     async def run_dream_now(self, agy_bin: str, workdir: str, timeout_sec: int = 180) -> str:
         """Run standalone one-shot `agy -p` memory consolidation keeping CORE.md <= 3000 bytes."""
         self._ensure_scaffold_files()
+        # Mark attempt date up front so a failing dream never loops every 10 min for an entire hour
+        self._last_dream_date = datetime.now().strftime("%Y-%m-%d")
+
         if self.sync_enabled:
             await self.sync_now(reason="pre-dream")
 
@@ -1154,24 +1394,28 @@ class MemoryManager:
             self.dream_model,
             "--output-format",
             "json",
-            "--dangerously-skip-permissions",
+            *self._dream_mode_args(),
         ]
 
-        log.info("Running memory consolidation (dream) with model=%s", self.dream_model)
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            cwd=workdir,
-            env=self._agy_env(),
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
+        log.info("Running memory consolidation (dream) with model=%s mode=%s", self.dream_model, self.agy_mode)
+        self._dreaming = True
         try:
-            stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout_sec)
-        except asyncio.TimeoutError:
-            proc.kill()
-            await proc.wait()
-            return f"Memory consolidation timed out after {timeout_sec}s."
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                cwd=workdir,
+                env=self._agy_env(),
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            try:
+                stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout_sec)
+            except asyncio.TimeoutError:
+                proc.kill()
+                await proc.wait()
+                return f"Memory consolidation timed out after {timeout_sec}s."
+        finally:
+            self._dreaming = False
 
         stdout = stdout_b.decode("utf-8", errors="replace").strip()
         stderr = _sanitize_text(stderr_b.decode("utf-8", errors="replace").strip(), self._extra_secrets)
@@ -1190,7 +1434,6 @@ class MemoryManager:
         except json.JSONDecodeError:
             summary = stdout or "Consolidation completed."
 
-        self._last_dream_date = datetime.now().strftime("%Y-%m-%d")
         core_bytes = len(self.core_path.read_bytes()) if self.core_path.exists() else 0
         if core_bytes > CORE_HARD_LIMIT_BYTES:
             log.warning("CORE.md still exceeds budget after dream (%d / %d B)", core_bytes, CORE_HARD_LIMIT_BYTES)
@@ -1245,11 +1488,17 @@ class MemoryManager:
             async def _periodic_sync() -> None:
                 assert self._stop_event is not None
                 while not self._stop_event.is_set():
+                    wait_sec = float(self.sync_interval_sec)
+                    if self._next_retry_ts > time.time():
+                        wait_sec = max(wait_sec, self._next_retry_ts - time.time())
                     try:
-                        await asyncio.wait_for(self._stop_event.wait(), timeout=self.sync_interval_sec)
+                        await asyncio.wait_for(self._stop_event.wait(), timeout=wait_sec)
                         break
                     except asyncio.TimeoutError:
                         pass
+                    if self._dreaming:
+                        log.debug("[memory-sync] skipping periodic sync while dream consolidation is active")
+                        continue
                     try:
                         res = await self.sync_now(reason="periodic")
                         log.debug("[memory-sync] %s", res)
@@ -1268,26 +1517,31 @@ class MemoryManager:
                     except asyncio.TimeoutError:
                         pass
                     try:
-                        now = datetime.now()
-                        today = now.strftime("%Y-%m-%d")
-                        busy = bool(self._is_busy and self._is_busy())
-                        if now.hour == self.dream_hour and not busy:
-                            if self._last_dream_date != today:
-                                core_bytes = len(self.core_path.read_bytes()) if self.core_path.exists() else 0
-                                if self._count_inbox_entries() > 0 or core_bytes > CORE_HARD_LIMIT_BYTES:
-                                    res = await self.run_dream_now(agy_bin, workdir)
-                                    log.info("[memory-dream] %s", res)
-                                else:
-                                    self._last_dream_date = today
-
-                            # Weekly conversation database cleanup/compaction
-                            if (time.time() - self._last_maintenance_ts) >= 7 * 86400:
-                                await self._run_conversation_maintenance(agy_bin, workdir)
-                                self._last_maintenance_ts = time.time()
+                        await self._maybe_run_scheduled_maintenance(agy_bin, workdir)
                     except Exception as exc:
                         log.warning("Nightly memory/maintenance loop error: %s", exc)
 
             self._bg_tasks.append(loop.create_task(_maintenance_loop(), name="memory-maintenance"))
+
+    async def _maybe_run_scheduled_maintenance(self, agy_bin: str, workdir: str) -> None:
+        """Evaluate nightly dream & weekly conversation maintenance (exposed for deterministic testing)."""
+        now = datetime.now()
+        today = now.strftime("%Y-%m-%d")
+        busy = bool(self._is_busy and self._is_busy())
+        if now.hour != self.dream_hour or busy:
+            return
+
+        if self._last_dream_date != today:
+            core_bytes = len(self.core_path.read_bytes()) if self.core_path.exists() else 0
+            if self._count_inbox_entries() > 0 or core_bytes > CORE_HARD_LIMIT_BYTES:
+                res = await self.run_dream_now(agy_bin, workdir)
+                log.info("[memory-dream] %s", res)
+            else:
+                self._last_dream_date = today
+
+        if (time.time() - self._last_maintenance_ts) >= 7 * 86400:
+            await self._run_conversation_maintenance(agy_bin, workdir)
+            self._last_maintenance_ts = time.time()
 
     async def stop(self) -> None:
         """Stop background tasks cleanly and remove temporary credential helper."""

@@ -37,6 +37,8 @@ try:
         sanitize_file_links,
         sanitize_rich_markdown,
         split_markdown_chunks,
+        truncate_utf16,
+        utf16_len,
     )
 except ImportError:
     from tg_format import (  # type: ignore[no-redef]
@@ -47,6 +49,8 @@ except ImportError:
         sanitize_file_links,
         sanitize_rich_markdown,
         split_markdown_chunks,
+        truncate_utf16,
+        utf16_len,
     )
 
 log = logging.getLogger("agy-telegram-bridge")
@@ -164,17 +168,32 @@ def _load_file_input(
     return (p.name or default_name, data, ctype or "application/octet-stream")
 
 
+_NON_IDEMPOTENT_METHODS: frozenset[str] = frozenset(
+    {
+        "sendMessage",
+        "sendRichMessage",
+        "sendDocument",
+        "sendPhoto",
+        "createForumTopic",
+        "answerGuestQuery",
+    }
+)
+
+
 def _split_plain_chunks(text: str, limit: int = TELEGRAM_TEXT_MAX_LEN) -> list[str]:
     text = text.strip()
     if not text:
         return ["(empty response)"]
     chunks: list[str] = []
-    while len(text) > limit:
-        cut = text.rfind("\n", 0, limit)
-        if cut < limit // 2:
-            cut = text.rfind(" ", 0, limit)
-        if cut < limit // 2:
-            cut = limit
+    while utf16_len(text) > limit:
+        prefix = truncate_utf16(text, limit)
+        cut = prefix.rfind("\n")
+        if cut < len(prefix) // 2:
+            cut = prefix.rfind(" ")
+        if cut < len(prefix) // 2:
+            cut = len(prefix)
+        if cut <= 0:
+            cut = max(1, len(prefix))
         chunks.append(text[:cut].rstrip())
         text = text[cut:].lstrip()
     if text:
@@ -210,6 +229,8 @@ class TelegramAPI:
         # Dedicated connection + lock for long-polling getUpdates
         self._poll_lock = threading.Lock()
         self._poll_conn: http.client.HTTPSConnection | None = None
+        self._active_poll_conn: http.client.HTTPSConnection | None = None
+        self._poll_aborted = False
         self._closed = False
 
     def _redact(self, text: str) -> str:
@@ -225,7 +246,7 @@ class TelegramAPI:
             context=self._ssl_context,
         )
 
-    def _acquire_conn(self, timeout: float) -> http.client.HTTPSConnection:
+    def _acquire_conn_ex(self, timeout: float) -> tuple[http.client.HTTPSConnection, bool]:
         try:
             conn = self._pool.get_nowait()
             conn.timeout = timeout
@@ -234,10 +255,14 @@ class TelegramAPI:
                     conn.sock.settimeout(timeout)
                 except OSError:
                     self._safe_close(conn)
-                    return self._create_connection(timeout)
-            return conn
+                    return self._create_connection(timeout), False
+            return conn, True
         except queue.Empty:
-            return self._create_connection(timeout)
+            return self._create_connection(timeout), False
+
+    def _acquire_conn(self, timeout: float) -> http.client.HTTPSConnection:
+        conn, _ = self._acquire_conn_ex(timeout)
+        return conn
 
     def _release_conn(self, conn: http.client.HTTPSConnection, *, keep: bool = True) -> None:
         if not keep or self._closed:
@@ -257,12 +282,36 @@ class TelegramAPI:
         except Exception:
             pass
 
+    def abort_poll(self) -> None:
+        """
+        Immediately interrupt an in-flight long-polling `getUpdates` call so
+        SIGTERM shutdown completes in <1s instead of waiting up to 30s.
+        Safe to call from signal handler or another thread without acquiring _poll_lock.
+        """
+        self._poll_aborted = True
+        conn = self._active_poll_conn or self._poll_conn
+        if conn is None:
+            return
+        sock = getattr(conn, "sock", None)
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+        self._safe_close(conn)
+
     def close(self) -> None:
         """Close all pooled keep-alive HTTPS connections."""
         self._closed = True
+        self.abort_poll()
         with self._poll_lock:
             self._safe_close(self._poll_conn)
             self._poll_conn = None
+            self._active_poll_conn = None
         while True:
             try:
                 conn = self._pool.get_nowait()
@@ -347,6 +396,8 @@ class TelegramAPI:
             raw: bytes = b""
             with self._poll_lock:
                 for attempt in range(2):
+                    if self._closed or self._poll_aborted:
+                        raise ConnectionAbortedError("TelegramAPI poll aborted")
                     if self._poll_conn is None:
                         self._poll_conn = self._create_connection(timeout)
                     else:
@@ -357,6 +408,7 @@ class TelegramAPI:
                             except OSError:
                                 self._safe_close(self._poll_conn)
                                 self._poll_conn = self._create_connection(timeout)
+                    self._active_poll_conn = self._poll_conn
                     try:
                         status, raw, keep_alive = self._execute_on_conn(
                             self._poll_conn, http_method, path, body, req_headers
@@ -368,17 +420,22 @@ class TelegramAPI:
                     except _RECONNECTABLE_ERRORS:
                         self._safe_close(self._poll_conn)
                         self._poll_conn = None
-                        if attempt == 1:
+                        if attempt == 1 or self._closed or self._poll_aborted:
                             raise
                     except Exception:
                         self._safe_close(self._poll_conn)
                         self._poll_conn = None
                         raise
+                    finally:
+                        self._active_poll_conn = None
             return self._parse_api_response(method, status, raw)
 
-        # Pooled connection path with single transparent reconnect on stale keep-alive socket
+        # Pooled connection path with single transparent reconnect on stale keep-alive socket.
+        # For non-idempotent send methods, only retry stale pooled sockets (or pre-send
+        # CannotSendRequest) to avoid duplicating messages after a fresh connection fails mid-flight.
+        non_idempotent = method in _NON_IDEMPOTENT_METHODS
         for attempt in range(2):
-            conn = self._acquire_conn(timeout)
+            conn, reused = self._acquire_conn_ex(timeout)
             released = False
             try:
                 status, raw, keep_alive = self._execute_on_conn(
@@ -386,10 +443,15 @@ class TelegramAPI:
                 )
                 self._release_conn(conn, keep=keep_alive)
                 released = True
-            except _RECONNECTABLE_ERRORS:
+            except _RECONNECTABLE_ERRORS as exc:
                 if not released:
                     self._safe_close(conn)
-                if attempt == 1:
+                can_retry = (attempt == 0) and (
+                    not non_idempotent
+                    or reused
+                    or isinstance(exc, http.client.CannotSendRequest)
+                )
+                if not can_retry:
                     raise
                 continue
             except Exception:
@@ -694,6 +756,7 @@ class TelegramAPI:
         link_preview_options: dict[str, Any] | None = None,
         ephemeral_message_parameters: dict[str, Any] | None = None,
         disable_notification: bool | None = None,
+        retry_on_429: bool = True,
     ) -> dict[str, Any]:
         payload = _strip_none(
             {
@@ -710,7 +773,9 @@ class TelegramAPI:
                 "disable_notification": disable_notification,
             }
         )
-        res = await self.call("sendMessage", payload, timeout=20.0)
+        res = await self.call(
+            "sendMessage", payload, timeout=20.0, retry_on_429=retry_on_429
+        )
         return res["result"]
 
     async def edit_message_text(
@@ -868,7 +933,7 @@ class TelegramAPI:
         fallback_md: str | None = None
         if use_rich:
             rich_md = sanitize_rich_markdown(text)
-            if len(rich_md) <= TELEGRAM_RICH_MAX_LEN - 768:
+            if utf16_len(rich_md) <= TELEGRAM_RICH_MAX_LEN - 768:
                 rich_chunks = [rich_md]
             else:
                 rich_chunks = _split_plain_chunks(rich_md, limit=30000)
@@ -1234,6 +1299,15 @@ class TelegramAPI:
         )
         res = await self.call("answerInlineQuery", payload, timeout=15.0)
         return bool(res.get("result", True))
+
+    async def get_business_connection(self, business_connection_id: str) -> dict[str, Any]:
+        """Fetch BusinessConnection info on cache miss (e.g. after add-on restart)."""
+        res = await self.call(
+            "getBusinessConnection",
+            {"business_connection_id": business_connection_id},
+            timeout=15.0,
+        )
+        return res["result"]
 
     async def read_business_message(
         self,

@@ -788,6 +788,210 @@ class TestTelegramAPI(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(api._pool.empty())
         api.close()
 
+    async def test_abort_poll_and_non_idempotent_fresh_conn_no_retry_and_business_conn(self) -> None:
+        # 1. Non-idempotent sendMessage on a brand-new connection does NOT retry on RemoteDisconnected
+        fresh_drop = FakeHTTPSConnection(
+            [http.client.RemoteDisconnected("server closed mid-send")],
+            conn_id=1,
+        )
+        second_conn = FakeHTTPSConnection(
+            [FakeHTTPResponse(body={"ok": True, "result": {"message_id": 99}})],
+            conn_id=2,
+        )
+        api = TelegramAPI("12345:TOKEN")
+        conns = iter([fresh_drop, second_conn])
+        created: list[FakeHTTPSConnection] = []
+
+        def _factory(timeout: float) -> Any:
+            c = next(conns)
+            created.append(c)
+            return c
+
+        api._create_connection = _factory  # type: ignore[method-assign]
+        with self.assertRaises(http.client.RemoteDisconnected):
+            await api.send_message(10, "unlock door")
+        # Must NOT have created a 2nd connection to duplicate the send!
+        self.assertEqual(len(created), 1)
+
+        # 2. Stale POOLED keep-alive connection DOES transparently reconnect once on RemoteDisconnected
+        stale_pooled = FakeHTTPSConnection(
+            [http.client.RemoteDisconnected("idle timeout")],
+            conn_id=3,
+        )
+        api._pool.put_nowait(stale_pooled)
+        res = await api.send_message(10, "hello")
+        self.assertEqual(res["message_id"], 99)
+        self.assertTrue(stale_pooled.closed)
+
+        # 3. get_business_connection sends exact Bot API payload
+        calls: list[tuple[str, dict[str, Any]]] = []
+
+        async def _fake_call(
+            method: str,
+            payload: dict[str, Any] | None = None,
+            timeout: float = 40.0,
+            **kwargs: Any,
+        ) -> dict[str, Any]:
+            calls.append((method, dict(payload or {})))
+            return {"ok": True, "result": {"id": "bc_1", "user": {"id": 100}, "is_enabled": True}}
+
+        api.call = _fake_call  # type: ignore[method-assign]
+        bc = await api.get_business_connection("bc_1")
+        self.assertEqual(bc["id"], "bc_1")
+        self.assertEqual(calls[-1], ("getBusinessConnection", {"business_connection_id": "bc_1"}))
+
+        # 4. abort_poll sets _poll_aborted so in-flight RemoteDisconnected NEVER reconnects for attempt=1!
+        api_poll = TelegramAPI("12345:TOKEN")
+        poll_attempts: list[int] = []
+
+        class _AbortingPollConn(FakeHTTPSConnection):
+            def getresponse(self) -> FakeHTTPResponse:
+                poll_attempts.append(1)
+                api_poll.abort_poll()
+                raise http.client.RemoteDisconnected("aborted by SIGTERM")
+
+        api_poll._create_connection = lambda timeout: _AbortingPollConn([], conn_id=9)  # type: ignore[method-assign]
+        with self.assertRaises(http.client.RemoteDisconnected):
+            await api_poll.get_updates(timeout=30)
+        self.assertEqual(len(poll_attempts), 1)
+        api_poll.close()
+        api.close()
+
+    async def test_long_multichunk_reply_parameters_first_only_markup_last_only(self) -> None:
+        calls: list[tuple[str, dict[str, Any]]] = []
+
+        async def _fake_call(
+            method: str,
+            payload: dict[str, Any] | None = None,
+            timeout: float = 40.0,
+            **kwargs: Any,
+        ) -> dict[str, Any]:
+            calls.append((method, dict(payload or {})))
+            return {"ok": True, "result": {"message_id": len(calls)}}
+
+        api = TelegramAPI("12345:TOKEN")
+        api.call = _fake_call  # type: ignore[method-assign]
+
+        # >4096 UTF-16 via emojis in rich_mode="off" -> multiple HTML chunks
+        long_emoji = ("🔥 " * 2500).strip()  # 7500 UTF-16 units
+        kb = {"inline_keyboard": [[{"text": "OK", "callback_data": "ok"}]]}
+        await api.send_formatted_text(
+            10,
+            long_emoji,
+            rich_mode="off",
+            reply_parameters={"message_id": 55},
+            reply_markup=kb,
+        )
+        self.assertGreaterEqual(len(calls), 2)
+        for idx, (method, payload) in enumerate(calls):
+            self.assertEqual(method, "sendMessage")
+            self.assertLessEqual(tg_format.utf16_len(payload["text"]), 4096)
+            if idx == 0:
+                self.assertIn("reply_parameters", payload)
+            else:
+                self.assertNotIn("reply_parameters", payload)
+            if idx == len(calls) - 1:
+                self.assertEqual(payload.get("reply_markup"), kb)
+            else:
+                self.assertNotIn("reply_markup", payload)
+
+        # >32768 UTF-16 in rich_mode="on" -> multiple sendRichMessage chunks
+        calls.clear()
+        huge_rich = ("# Section\n\n" + ("word " * 8000)).strip()
+        await api.send_formatted_text(
+            10,
+            huge_rich,
+            rich_mode="on",
+            reply_parameters={"message_id": 56},
+            reply_markup=kb,
+        )
+        self.assertGreaterEqual(len(calls), 2)
+        self.assertIn("reply_parameters", calls[0][1])
+        self.assertNotIn("reply_parameters", calls[-1][1])
+        self.assertNotIn("reply_markup", calls[0][1])
+        self.assertEqual(calls[-1][1].get("reply_markup"), kb)
+
+
+class TestUTF16AndMarkdownEdgeCases(unittest.TestCase):
+    def test_utf16_length_truncation_and_emoji_chunking(self) -> None:
+        # Each 🔥 is 1 Python code point but 2 UTF-16 code units!
+        emojis_3000 = "🔥" * 3000
+        self.assertEqual(len(emojis_3000), 3000)
+        self.assertEqual(tg_format.utf16_len(emojis_3000), 6000)
+        self.assertTrue(tg_format.needs_rich_message(emojis_3000))
+
+        chunks = tg_format.split_markdown_chunks(emojis_3000, limit=3800)
+        self.assertGreaterEqual(len(chunks), 2)
+        for c in chunks:
+            self.assertLessEqual(tg_format.utf16_len(c), 4096)
+            self.assertLessEqual(tg_format.utf16_len(tg_format.markdown_to_telegram_html(c)), 4096)
+
+        # Mixed CJK + emoji + HTML-expanding chars
+        mixed = ("你好🔥 <light.living> & $10\n" * 400).strip()
+        mchunks = tg_format.split_markdown_chunks(mixed, limit=3800)
+        self.assertGreaterEqual(len(mchunks), 2)
+        for c in mchunks:
+            self.assertLessEqual(tg_format.utf16_len(tg_format.markdown_to_telegram_html(c)), 4096)
+
+        # Plain splitter also obeys UTF-16 limit
+        from agy_telegram_bridge.tg_api import _split_plain_chunks
+
+        pchunks = _split_plain_chunks(emojis_3000, limit=4096)
+        self.assertEqual(len(pchunks), 2)
+        for p in pchunks:
+            self.assertLessEqual(tg_format.utf16_len(p), 4096)
+
+    def test_markdown_critic_edge_cases(self) -> None:
+        # 2*3*4 must NOT become italic
+        self.assertEqual(tg_format.markdown_to_telegram_html("Compute 2*3*4 = 24"), "Compute 2*3*4 = 24")
+        # <light.living> escaped in HTML and rich markdown
+        self.assertIn("&lt;light.living&gt;", tg_format.markdown_to_telegram_html("Check <light.living>"))
+        self.assertIn("&lt;light.living&gt;", tg_format.sanitize_rich_markdown("Check <light.living>"))
+        # $10 & $20
+        self.assertEqual(tg_format.markdown_to_telegram_html("$10 & $20"), "$10 &amp; $20")
+        self.assertEqual(tg_format.sanitize_rich_markdown("$10 & $20"), "\\$10 & \\$20")
+        # javascript: URL must NOT be linked
+        js_html = tg_format.markdown_to_telegram_html("Click [x](javascript:alert(1)) now")
+        self.assertNotIn("<a href", js_html)
+        self.assertIn("javascript:alert(1)", js_html)
+        # Nested lists
+        nested = "- Top\n  - Child\n    - Leaf"
+        n_html = tg_format.markdown_to_telegram_html(nested)
+        self.assertIn("• Top", n_html)
+        self.assertIn("  • Child", n_html)
+        self.assertIn("    • Leaf", n_html)
+        # Heading with inline code
+        self.assertEqual(
+            tg_format.markdown_to_telegram_html("## Fix `bot.py`"),
+            "<b>Fix <code>bot.py</code></b>",
+        )
+        # [`file`](file:///a.py#L1) inside list item
+        li_html = tg_format.markdown_to_telegram_html("- See [`file`](file:///a.py#L1)")
+        self.assertNotIn("file://", li_html)
+        self.assertIn("<code>file</code>", li_html)
+        # Pipe table in HTML fallback renders cleanly without crashing
+        tbl_html = tg_format.markdown_to_telegram_html("| K | V |\n|---|---|\n| AC | 24C |")
+        self.assertIn("| AC | 24C |", tbl_html)
+        # Crossed *a **b* c** never misnests
+        crossed2 = tg_format.markdown_to_telegram_html("*a **b* c**")
+        self.assertNotIn("</b></i>", crossed2)
+        self.assertNotIn("</i></b>", crossed2)
+
+    def test_safe_tail_preview_unclosed_fence_and_mid_fence_cut(self) -> None:
+        # Unclosed fence during streaming gets cleanly closed
+        unclosed = "Intro\n```python\ndef f():\n    return 1"
+        prev = tg_format.safe_tail_preview(unclosed, 1000)
+        self.assertTrue(prev.endswith("\n```"))
+        self.assertIn('<pre><code class="language-python">', tg_format.markdown_to_telegram_html(prev))
+
+        # Tail cut in the middle of a huge fenced code block reopens the fence header!
+        big_code = "Intro\n```python\n" + "\n".join(f"line_{i} = {i}" for i in range(400)) + "\n```\nEnd."
+        prev2 = tg_format.safe_tail_preview(big_code, 300)
+        self.assertIn("```python\n", prev2)
+        html2 = tg_format.markdown_to_telegram_html(prev2)
+        self.assertIn('<pre><code class="language-python">', html2)
+        self.assertIn("End.", html2)
+
 
 if __name__ == "__main__":
     unittest.main()

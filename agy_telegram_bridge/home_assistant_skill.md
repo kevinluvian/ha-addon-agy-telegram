@@ -16,16 +16,18 @@ Use `/usr/local/bin/ha-ctl` for low-latency, single-call control and verificatio
 ha-ctl status
 ha-ctl config
 
-# Discover entities, areas, and wall-switch operation modes
-ha-ctl states light                      # list entities in a domain (or omit domain for all)
+# Discover entities, areas, and wall-switch operation modes (large `states` lists are capped; prefer `search`)
+ha-ctl states light                      # list entities in a domain (or omit domain for capped summary)
 ha-ctl search "living"                   # case-insensitive entity_id / friendly_name search
-ha-ctl get light.example                 # full state & attributes of one entity
+ha-ctl get light.example                 # full state & attributes (sensitive tokens auto-redacted)
 ha-ctl areas                             # areas and their assigned entities
 ha-ctl modes                             # check select.*operation_mode* (decoupled vs control_relay)
 
-# Call a service AND get verified post-action state in one command
+# Call a service AND get verified post-action state in one command (default settle wait; POST is never retried)
 ha-ctl call light turn_on light.example '{"brightness_pct": 80}'
 ha-ctl call climate set_temperature climate.example '{"temperature": 24, "hvac_mode": "cool"}'
+ha-ctl call light turn_on light.example '{"brightness_pct": 50}' --wait 0.5   # custom settle wait (or --no-wait)
+ha-ctl call homeassistant restart - --no-verify                              # skip post-call state read on restart
 
 # Inspect available service schemas or recent HA error logs
 ha-ctl services climate

@@ -70,6 +70,86 @@ _HEADING_RE = re.compile(r"^[ \t]{0,3}#{1,6}[ \t]+\S", re.MULTILINE)
 _TASK_LIST_RE = re.compile(r"^[ \t]*[-*+][ \t]+\[[ xX]\][ \t]+", re.MULTILINE)
 
 
+def utf16_len(text: str) -> int:
+    """Return text length in UTF-16 code units (Telegram Bot API's length unit)."""
+    if not text:
+        return 0
+    return len(text.encode("utf-16-le")) // 2
+
+
+def truncate_utf16(text: str, max_units: int, *, from_end: bool = False) -> str:
+    """
+    Truncate `text` to at most `max_units` UTF-16 code units without splitting
+    surrogate pairs.
+    """
+    if max_units <= 0 or not text:
+        return ""
+    if utf16_len(text) <= max_units:
+        return text
+    if not from_end:
+        # Binary search max Python prefix whose UTF-16 length <= max_units
+        lo, hi = 0, len(text)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if utf16_len(text[:mid]) <= max_units:
+                lo = mid
+            else:
+                hi = mid - 1
+        return text[:lo]
+    # Take suffix from end with UTF-16 length <= max_units
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if utf16_len(text[mid:]) <= max_units:
+            hi = mid
+        else:
+            lo = mid + 1
+    return text[lo:]
+
+
+def safe_tail_preview(md: str, max_utf16: int) -> str:
+    """
+    Return a tail preview of streaming Markdown capped to `max_utf16` UTF-16 units
+    without cutting inside an open fenced code block and inverting rendering.
+    """
+    text = (md or "").strip()
+    if not text:
+        return ""
+    if utf16_len(text) <= max_utf16:
+        # Close any currently unclosed fence for clean streaming HTML preview
+        in_f, f_ch, f_len, _f_hdr = False, "", 0, ""
+        for ln in text.split("\n"):
+            in_f, f_ch, f_len, _f_hdr = _update_fence_state(ln, in_f, f_ch, f_len, _f_hdr)
+        if in_f:
+            return f"{text}\n{f_ch * f_len}"
+        return text
+
+    budget = max(64, max_utf16 - 40)
+    tail = truncate_utf16(text, budget, from_end=True)
+    cut_pos = len(text) - len(tail)
+    # Determine whether the prefix before `cut_pos` left us inside a fenced code block
+    prefix = text[:cut_pos]
+    in_f, f_ch, f_len, f_hdr = False, "", 0, ""
+    for ln in prefix.split("\n"):
+        in_f, f_ch, f_len, f_hdr = _update_fence_state(ln, in_f, f_ch, f_len, f_hdr)
+    # Snap tail to next newline when inside a line if possible
+    nl = tail.find("\n")
+    if nl != -1 and nl < len(tail) // 4:
+        in_f, f_ch, f_len, f_hdr = _update_fence_state(tail[:nl], in_f, f_ch, f_len, f_hdr)
+        tail = tail[nl + 1 :]
+    if in_f:
+        preview = f"…\n{f_hdr}\n{tail}"
+    else:
+        preview = f"…\n{tail}"
+    # Close any unclosed fence at the end of preview
+    end_in_f, end_ch, end_len, _ = False, "", 0, ""
+    for ln in preview.split("\n"):
+        end_in_f, end_ch, end_len, _ = _update_fence_state(ln, end_in_f, end_ch, end_len, _)
+    if end_in_f:
+        preview = f"{preview}\n{end_ch * end_len}"
+    return preview
+
+
 def normalize_reaction_emoji(raw: str | None) -> tuple[str | None, str | None]:
     """
     Validate and normalize a Telegram reaction emoji or custom emoji ID.
@@ -313,8 +393,8 @@ def _format_inline_html(text: str) -> str:
     text = _sub_balanced(r"~~(?=\S)(.+?)(?<=\S)~~", "<s>", "</s>", text)
     # Spoiler
     text = _sub_balanced(r"\|\|(?=\S)(.+?)(?<=\S)\|\|", "<tg-spoiler>", "</tg-spoiler>", text)
-    # Italic (*text* and strict word-boundary _text_ so snake_case stays untouched)
-    text = _sub_balanced(r"(?<!\*)\*(?!\s|\*)(.+?)(?<!\s|\*)\*(?!\*)", "<i>", "</i>", text)
+    # Italic (*text* and strict word-boundary _text_ so snake_case and 2*3*4 stay untouched)
+    text = _sub_balanced(r"(?<![\w*])\*(?!\s|\*)(.+?)(?<!\s|\*)\*(?![\w*])", "<i>", "</i>", text)
     text = _sub_balanced(r"(?<!\w)_(?!\s|_)([^_\n]+?)(?<!\s|_)_(?!\w)", "<i>", "</i>", text)
     return text
 
@@ -512,11 +592,11 @@ def needs_rich_message(md: str) -> bool:
     """
     Return True when Markdown benefits from Bot API 10.1+ `sendRichMessage`:
     contains pipe tables, `#` headings, task lists `- [ ]`/`- [x]`,
-    display LaTeX `$$...$$` (all checked outside fenced code blocks), or len > 4000.
+    display LaTeX `$$...$$` (all checked outside fenced code blocks), or utf16_len > 4000.
     """
     if not md:
         return False
-    if len(md) > 4000:
+    if utf16_len(md) > 4000:
         return True
 
     prose = "\n".join(seg for is_fence, seg in _split_fenced_segments(md) if not is_fence)
@@ -559,14 +639,14 @@ def _update_fence_state(
 
 def _split_raw_markdown_once(md: str, limit: int) -> list[str]:
     """
-    Split raw Markdown into chunks of at most `limit` characters at paragraph/line/space
-    boundaries, closing any open fenced code block at chunk end and reopening it on
-    the next chunk with the original language tag.
+    Split raw Markdown into chunks of at most `limit` UTF-16 code units at
+    paragraph/line/space boundaries, closing any open fenced code block at chunk
+    end and reopening it on the next chunk with the original language tag.
     """
     text = md.strip()
     if not text:
         return []
-    if len(text) <= limit:
+    if utf16_len(text) <= limit:
         return [text]
 
     lines = text.split("\n")
@@ -579,8 +659,10 @@ def _split_raw_markdown_once(md: str, limit: int) -> list[str]:
     fence_len = 0
     fence_header = ""
 
-    def _close_suffix() -> str:
-        return f"\n{fence_char * fence_len}" if in_fence else ""
+    def _lines_u16(ls: list[str]) -> int:
+        if not ls:
+            return 0
+        return sum(utf16_len(x) for x in ls) + (len(ls) - 1)
 
     def _flush() -> None:
         nonlocal cur_lines, cur_len
@@ -594,47 +676,51 @@ def _split_raw_markdown_once(md: str, limit: int) -> list[str]:
             chunks.append(body)
         if in_fence:
             cur_lines = [fence_header]
-            cur_len = len(fence_header)
+            cur_len = utf16_len(fence_header)
         else:
             cur_lines = []
             cur_len = 0
 
     for line in lines:
         close_reserve = (fence_len + 1) if in_fence else 0
-        # Handle a single line longer than available space
-        max_line_len = max(64, limit - close_reserve - (len(fence_header) + 1 if in_fence else 0))
+        header_reserve = (utf16_len(fence_header) + 1) if in_fence else 0
+        max_line_len = max(64, limit - close_reserve - header_reserve)
+        line_u16 = utf16_len(line)
 
-        if len(line) > max_line_len:
-            # Flush existing buffer first if non-empty (and not just a freshly reopened fence header)
+        if line_u16 > max_line_len:
             if cur_lines and not (in_fence and len(cur_lines) == 1 and cur_lines[0] == fence_header):
                 _flush()
             remaining = line
-            while len(remaining) > max_line_len:
-                cut = remaining.rfind(" ", 0, max_line_len)
-                if cut < max_line_len // 2:
-                    cut = max_line_len
+            while utf16_len(remaining) > max_line_len:
+                prefix = truncate_utf16(remaining, max_line_len)
+                cut = prefix.rfind(" ")
+                if cut < len(prefix) // 2:
+                    cut = len(prefix)
+                if cut <= 0:
+                    cut = max(1, len(prefix))
                 part = remaining[:cut].rstrip()
-                remaining = remaining[cut:].lstrip() if cut < len(remaining) and remaining[cut] == " " else remaining[cut:]
+                remaining = (
+                    remaining[cut:].lstrip()
+                    if cut < len(remaining) and remaining[cut] == " "
+                    else remaining[cut:]
+                )
                 cur_lines.append(part)
-                cur_len = sum(len(x) for x in cur_lines) + max(0, len(cur_lines) - 1)
+                cur_len = _lines_u16(cur_lines)
                 _flush()
             if remaining:
                 cur_lines.append(remaining)
-                cur_len = sum(len(x) for x in cur_lines) + max(0, len(cur_lines) - 1)
+                cur_len = _lines_u16(cur_lines)
             in_fence, fence_char, fence_len, fence_header = _update_fence_state(
                 line, in_fence, fence_char, fence_len, fence_header
             )
             continue
 
-        # Check if appending this line would exceed limit (accounting for closing fence)
         next_in_fence, next_char, next_flen, next_header = _update_fence_state(
             line, in_fence, fence_char, fence_len, fence_header
         )
         projected_close = (next_flen + 1) if next_in_fence else 0
-        added_len = len(line) + (1 if cur_lines else 0)
+        added_len = line_u16 + (1 if cur_lines else 0)
         if cur_lines and (cur_len + added_len + projected_close) > limit:
-            # Prefer splitting on the nearest preceding blank line (paragraph boundary)
-            # when outside a code fence and the blank line is in the second half of buffer.
             if not in_fence:
                 blank_idx = -1
                 for idx in range(len(cur_lines) - 1, 0, -1):
@@ -647,14 +733,14 @@ def _split_raw_markdown_once(md: str, limit: int) -> list[str]:
                     if prefix:
                         chunks.append(prefix)
                     cur_lines = tail
-                    cur_len = sum(len(x) for x in cur_lines) + max(0, len(cur_lines) - 1)
+                    cur_len = _lines_u16(cur_lines)
                 else:
                     _flush()
             else:
                 _flush()
 
         cur_lines.append(line)
-        cur_len = sum(len(x) for x in cur_lines) + max(0, len(cur_lines) - 1)
+        cur_len = _lines_u16(cur_lines)
         in_fence, fence_char, fence_len, fence_header = (
             next_in_fence,
             next_char,
@@ -677,7 +763,7 @@ def split_markdown_chunks(md: str, limit: int = 3800) -> list[str]:
     """
     Split raw Markdown before HTML conversion at paragraph/line/space boundaries,
     closing and reopening fenced code blocks across chunks and verifying that every
-    chunk's converted Telegram HTML stays <= 4096 characters.
+    chunk's converted Telegram HTML stays <= 4096 UTF-16 code units.
     """
     text = sanitize_file_links(md).strip()
     if not text:
@@ -686,19 +772,22 @@ def split_markdown_chunks(md: str, limit: int = 3800) -> list[str]:
     effective_limit = max(256, min(limit, TELEGRAM_TEXT_MAX_LEN))
     initial = _split_raw_markdown_once(text, effective_limit)
 
-    # Safety pass: if heavy HTML escaping or markup pushes any chunk's rendered HTML
-    # over Telegram's 4096-character limit, recursively split that chunk smaller.
     verified: list[str] = []
     queue: list[tuple[str, int]] = [(c, effective_limit) for c in initial]
     while queue:
         chunk, cur_lim = queue.pop(0)
         html_out = markdown_to_telegram_html(chunk)
-        if len(html_out) <= TELEGRAM_TEXT_MAX_LEN or cur_lim <= 256:
+        html_u16 = utf16_len(html_out)
+        if html_u16 <= TELEGRAM_TEXT_MAX_LEN or cur_lim <= 256:
             verified.append(chunk)
         else:
-            smaller_lim = max(256, int(cur_lim * (TELEGRAM_TEXT_MAX_LEN - 128) / max(len(html_out), 1)))
-            if smaller_lim >= len(chunk):
-                smaller_lim = max(256, len(chunk) // 2)
+            chunk_u16 = utf16_len(chunk)
+            smaller_lim = max(
+                256,
+                int(cur_lim * (TELEGRAM_TEXT_MAX_LEN - 128) / max(html_u16, 1)),
+            )
+            if smaller_lim >= chunk_u16:
+                smaller_lim = max(256, chunk_u16 // 2)
             sub_chunks = _split_raw_markdown_once(chunk, smaller_lim)
             if len(sub_chunks) <= 1:
                 verified.append(chunk)

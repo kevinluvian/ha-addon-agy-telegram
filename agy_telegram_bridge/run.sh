@@ -1,15 +1,19 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-OPTIONS_FILE="/data/options.json"
+OPTIONS_FILE="${OPTIONS_FILE:-/data/options.json}"
+APP_DIR="${APP_DIR:-/app}"
+TTYD_BIN="${TTYD_BIN:-ttyd}"
+TTYD_PORT="${TTYD_PORT:-8099}"
+BOT_SCRIPT="${BOT_SCRIPT:-${APP_DIR}/bot.py}"
 
 # Persist all Antigravity credentials, settings, skills, and workspace in /data (survives rebuilds/restarts)
-export HOME="/data/home"
+export HOME="${DATA_HOME:-/data/home}"
 export PATH="/usr/local/bin:/root/.local/bin:${PATH}"
-export AGY_BIN="/usr/local/bin/agy"
-export AGY_WORKDIR="/data/home/workspace"
+export AGY_BIN="${AGY_BIN:-/usr/local/bin/agy}"
+export AGY_WORKDIR="${AGY_WORKDIR:-${HOME}/workspace}"
 export MEMORY_DIR="${AGY_WORKDIR}/memory"
-export MEMORY_PROTOCOL_TEMPLATE="/app/memory_protocol.md"
+export MEMORY_PROTOCOL_TEMPLATE="${APP_DIR}/memory_protocol.md"
 export STATE_FILE="${HOME}/state.json"
 export AGY_CLI_DISABLE_AUTO_UPDATE=true
 
@@ -25,15 +29,15 @@ mkdir -p \
 
 # Add a friendly hint for the Ingress Web UI terminal
 if [ ! -f "${HOME}/.bashrc" ]; then
-  cat > "${HOME}/.bashrc" <<'EOF'
-export HOME="/data/home"
-export PATH="/usr/local/bin:/root/.local/bin:${PATH}"
+  cat > "${HOME}/.bashrc" <<EOF
+export HOME="${HOME}"
+export PATH="/usr/local/bin:/root/.local/bin:\${PATH}"
 export AGY_CLI_DISABLE_AUTO_UPDATE=true
-cd /data/home/workspace 2>/dev/null || true
+cd "${AGY_WORKDIR}" 2>/dev/null || true
 echo ""
 echo "=== Antigravity Telegram Bridge (HAOS Add-on) ==="
 echo "  1. Run: agy          (sign in once, or run /permissions, /model, then /exit)"
-echo "  2. Credentials, persona & memory persist in /data/home/"
+echo "  2. Credentials, persona & memory persist in ${HOME}/"
 echo ""
 EOF
 fi
@@ -52,7 +56,7 @@ EOF
   echo "[run.sh] Seeded lean Antigravity CLI settings at ${CLI_SETTINGS_FILE}"
 fi
 
-# Read add-on options safely (preserving false, 0, and explicit empty strings)
+# Read add-on options safely (preserving false, 0, -1, and explicit empty strings)
 read_opt() {
   local key="$1"
   local default="${2:-}"
@@ -96,6 +100,7 @@ export AUTO_CONFIGURE_BOT_SETTINGS="$(read_opt auto_configure_bot_settings "true
 export PREWARM_SESSIONS="$(read_opt prewarm_sessions "1")"
 export MAX_LIVE_SESSIONS="$(read_opt max_live_sessions "4")"
 export SESSION_IDLE_TIMEOUT_MIN="$(read_opt session_idle_timeout_min "60")"
+export TURN_TIMEOUT_SEC="$(read_opt turn_timeout_sec "300")"
 export MEMORY_SYNC_REPO="$(read_opt memory_sync_repo "")"
 export MEMORY_SYNC_TOKEN="$(read_opt memory_sync_token "")"
 export MEMORY_SYNC_BRANCH="$(read_opt memory_sync_branch "main")"
@@ -103,12 +108,15 @@ export MEMORY_SYNC_INTERVAL_SEC="$(read_opt memory_sync_interval_sec "300")"
 export MEMORY_DREAM_HOUR="$(read_opt memory_dream_hour "4")"
 export MEMORY_DREAM_MODEL="$(read_opt memory_dream_model "gemini-4-hydrogen-medium")"
 
-# Refresh managed local Home Assistant skill (uses HA Supervisor API + auto-injected $SUPERVISOR_TOKEN)
+# Sync or remove managed local Home Assistant skill (Audit P1 #24: remove when disabled)
+SKILL_DIR="${HOME}/.gemini/skills/home-assistant"
 if [ "${ENABLE_HA_SKILL}" = "true" ]; then
-  SKILL_DIR="${HOME}/.gemini/skills/home-assistant"
   mkdir -p "${SKILL_DIR}"
-  cp /app/home_assistant_skill.md "${SKILL_DIR}/SKILL.md"
+  cp "${APP_DIR}/home_assistant_skill.md" "${SKILL_DIR}/SKILL.md"
   echo "[run.sh] Synced local Home Assistant skill to ${SKILL_DIR}/SKILL.md"
+else
+  rm -rf "${SKILL_DIR}"
+  echo "[run.sh] Disabled local Home Assistant skill (removed ${SKILL_DIR})"
 fi
 
 # Seed baseline memory files if absent so AGENTS.md includes never dangle before bot.py starts
@@ -130,13 +138,15 @@ cat > "${AGY_WORKDIR}/AGENTS.md" <<'EOF'
 @[Core Memory](memory/CORE.md)
 EOF
 
-# Render active persona rule & ensure memory discovery manifests via Python (safe escaping)
-python3 - <<'PY'
+# Render active persona rule & ensure memory discovery manifests via Python (single-pass safe substitution)
+APP_DIR="${APP_DIR}" python3 - <<'PY'
 import json
 import os
+import re
 from pathlib import Path
 
 workdir = Path(os.environ["AGY_WORKDIR"])
+app_dir = Path(os.environ.get("APP_DIR", "/app"))
 style = os.environ.get("PERSONA_STYLE", "butler").strip().lower() or "butler"
 owner_name = os.environ.get("OWNER_NAME", "").strip()
 
@@ -149,16 +159,19 @@ else:
     primary_address = "Sir"
     alt_address_clause = ""
 
+PLACEHOLDERS = {
+    "{{OWNER_LABEL}}": owner_label,
+    "{{PRIMARY_ADDRESS}}": primary_address,
+    "{{ALT_ADDRESS_CLAUSE}}": alt_address_clause,
+}
+PLACEHOLDER_RE = re.compile("|".join(re.escape(k) for k in PLACEHOLDERS))
+
 def render_template(path: Path) -> str:
     text = path.read_text(encoding="utf-8")
-    return (
-        text.replace("{{OWNER_LABEL}}", owner_label)
-        .replace("{{PRIMARY_ADDRESS}}", primary_address)
-        .replace("{{ALT_ADDRESS_CLAUSE}}", alt_address_clause)
-    )
+    return PLACEHOLDER_RE.sub(lambda m: PLACEHOLDERS[m.group(0)], text)
 
-butler_tpl = Path("/app/personas/butler.md")
-neutral_tpl = Path("/app/personas/neutral.md")
+butler_tpl = app_dir / "personas" / "butler.md"
+neutral_tpl = app_dir / "personas" / "neutral.md"
 rule_target = workdir / ".agents" / "rules" / "01-persona.md"
 rule_target.parent.mkdir(parents=True, exist_ok=True)
 
@@ -211,12 +224,12 @@ PY
 # Start ttyd on port 8099 for Home Assistant Ingress ("Open Web UI")
 # -W enables writable terminal (required for ttyd >= 1.7.4)
 # -- stops ttyd option parsing so `bash -i` is not misparsed as `ttyd -i` (tsl0922/ttyd#1575 SIGSEGV)
-echo "[run.sh] Starting Web UI terminal (ttyd) on Ingress port 8099..."
-TTYD_ARGS=(-W -p 8099 -t titleFixed="Antigravity CLI")
-if [ -f /app/ttyd_index.html ]; then
-  TTYD_ARGS+=(-I /app/ttyd_index.html)
+echo "[run.sh] Starting Web UI terminal (ttyd) on Ingress port ${TTYD_PORT}..."
+TTYD_ARGS=(-W -p "${TTYD_PORT}" -t titleFixed="Antigravity CLI")
+if [ -f "${APP_DIR}/ttyd_index.html" ]; then
+  TTYD_ARGS+=(-I "${APP_DIR}/ttyd_index.html")
 fi
-ttyd "${TTYD_ARGS[@]}" -- bash -i &
+"${TTYD_BIN}" "${TTYD_ARGS[@]}" -- bash -i &
 TTYD_PID=$!
 
 cleanup() {
@@ -235,4 +248,4 @@ if [ -z "${TELEGRAM_BOT_TOKEN}" ] || [ -z "${ALLOWED_USER_IDS}" ]; then
 fi
 
 echo "[run.sh] Starting Antigravity Telegram Bridge (workdir=${AGY_WORKDIR}, mode=${AGY_MODE}, persona=${PERSONA_STYLE}, streaming=${STREAMING_MODE})..."
-exec python3 /app/bot.py
+exec python3 "${BOT_SCRIPT}"

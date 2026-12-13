@@ -1,5 +1,5 @@
 name: "Antigravity Telegram Bridge"
-version: "2.0.0"
+version: "2.0.1"
 slug: "agy_telegram_bridge"
 description: "Google Antigravity CLI (agy) Telegram AI Agent bridge with streaming, persistent memory, and local Home Assistant control"
 arch:
@@ -8,6 +8,7 @@ arch:
 init: true
 startup: services
 boot: auto
+timeout: 30
 ingress: true
 ingress_port: 8099
 panel_icon: "mdi:robot"
@@ -40,6 +41,7 @@ options:
   prewarm_sessions: 1
   max_live_sessions: 4
   session_idle_timeout_min: 60
+  turn_timeout_sec: 300
   memory_sync_repo: ""
   memory_sync_token: ""
   memory_sync_branch: "main"
@@ -73,6 +75,7 @@ schema:
   prewarm_sessions: int(0,4)
   max_live_sessions: int(1,8)
   session_idle_timeout_min: int(5,1440)
+  turn_timeout_sec: int(30,3600)
   memory_sync_repo: str?
   memory_sync_token: password?
   memory_sync_branch: str?

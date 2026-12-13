@@ -13,6 +13,7 @@ import tempfile
 import threading
 import time
 import unittest
+from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
@@ -106,6 +107,46 @@ class TestSessionStateStore(unittest.TestCase):
             store.set("1:0", {"conversation_id": "recovered"})
             self.assertEqual(SessionStateStore(path).get("1:0")["conversation_id"], "recovered")
 
+    def test_concurrent_threads_missing_parent_legacy_chats_and_readonly_oserror(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            # 1. Missing deeply nested parent dir auto-created + 10 concurrent threads writing
+            nested = Path(td) / "a" / "b" / "c" / "state.json"
+            store = SessionStateStore(nested)
+            errors: list[Exception] = []
+
+            def _worker(idx: int) -> None:
+                try:
+                    for step in range(5):
+                        store.record_turn(f"{idx}:0", conversation_id=f"c-{idx}", latency_ms=100.0 + step)
+                except Exception as exc:
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=_worker, args=(i,)) for i in range(10)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=5.0)
+            self.assertEqual(errors, [])
+            reloaded = SessionStateStore(nested)
+            self.assertEqual(len(reloaded.all_sessions()), 10)
+            for i in range(10):
+                self.assertEqual(reloaded.get(f"{i}:0")["turns"], 5)
+
+            # 2. Legacy "chats" JSON key loads cleanly
+            legacy_path = Path(td) / "legacy.json"
+            legacy_path.write_text(
+                json.dumps({"version": 1, "chats": {"42:0": {"conversation_id": "legacy-id", "turns": 3}}}),
+                encoding="utf-8",
+            )
+            legacy_store = SessionStateStore(legacy_path)
+            self.assertEqual(legacy_store.get("42:0")["conversation_id"], "legacy-id")
+
+            # 3. Read-only filesystem OSError during save keeps in-memory state & does NOT crash
+            with mock.patch("memory_sync._atomic_write_text", side_effect=OSError("Read-only file system")):
+                saved = legacy_store.set("99:0", {"conversation_id": "in-mem-only"})
+            self.assertEqual(saved["conversation_id"], "in-mem-only")
+            self.assertEqual(legacy_store.get("99:0")["conversation_id"], "in-mem-only")
+
 
 class TestSecretScanner(unittest.TestCase):
     def test_detects_all_secret_categories_without_leaking_values(self) -> None:
@@ -144,6 +185,18 @@ class TestSecretScanner(unittest.TestCase):
             "Time: 12:34:56 UTC\n"
         )
         self.assertEqual(scan_for_secrets(clean, [custom_secret]), [])
+
+    def test_false_positive_corpus(self) -> None:
+        corpus = "\n".join([
+            "UUID: 9ec58bfd-4d67-4f5e-83a5-9d907e9c6b1f",
+            "SHA256: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "Thumbnail base64: iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk",
+            "Compact timestamp: 20261213:14:30:00Z",
+            "HA entity: sensor.0x0011223344556677_linkquality",
+            "Switch mode: select.wall_switch_operation_mode=decoupled",
+            "Short numeric ratio: 123456789:short",
+        ])
+        self.assertEqual(scan_for_secrets(corpus), [])
 
 
 class TestMemoryManagerLocal(unittest.TestCase):
@@ -217,6 +270,126 @@ class TestMemoryManagerLocal(unittest.TestCase):
 
             count2, _ = mm.forget("Overflow note")
             self.assertEqual(count2, 1)
+
+    def test_remember_dedup_regression_html_comments_multiline_and_utf8_boundaries(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            mm = MemoryManager(memory_dir=Path(td) / "memory")
+            mm.ensure_initialized()
+
+            # Whitespace-only & empty rejected
+            self.assertIn("Nothing to remember", mm.remember("   \n\t  "))
+
+            # Substring-dedup regression: "I like tea" MUST NOT be skipped when "I like tea with milk" exists
+            r1 = mm.remember("I like tea with milk")
+            self.assertIn("Saved to core memory", r1)
+            r2 = mm.remember("I like tea")
+            self.assertIn("Saved to core memory", r2)
+            r3 = mm.remember("I like tea")
+            self.assertIn("Already in core memory", r3)
+
+            # Multiline collapsed cleanly; HTML comment text saved & forgettable
+            r4 = mm.remember("Line one\nLine two <!-- custom tag -->")
+            self.assertIn("Saved to core memory", r4)
+            core = mm.core_path.read_text(encoding="utf-8")
+            self.assertIn("Line one Line two <!-- custom tag -->", core)
+            cnt, _ = mm.forget("custom tag")
+            self.assertGreaterEqual(cnt, 1)
+
+            # Multibyte UTF-8 exact byte boundaries (2799 / 2800 / 3000 bytes)
+            # Each emoji '🔥' is 4 UTF-8 bytes
+            mm.core_path.write_text("# Core Memory\n\n## Quick Notes\n", encoding="utf-8")
+            base_len = len(mm.core_path.read_bytes())
+            # Fill so exact next bullet hits 2800 bytes
+            prefix = f"- [{datetime.now().strftime('%Y-%m-%d')}] "
+            target_fact_bytes = CORE_SOFT_LIMIT_BYTES - base_len - len(prefix.encode("utf-8")) - 1  # -1 for '\n'
+            # Make fact using 4-byte emoji + ASCII pad to hit exact 2800 B
+            emojis = "🔥" * (target_fact_bytes // 4)
+            pad = "x" * (target_fact_bytes % 4)
+            exact_res = mm.remember(emojis + pad)
+            self.assertIn("Saved to core memory", exact_res)
+            self.assertEqual(len(mm.core_path.read_bytes()), CORE_SOFT_LIMIT_BYTES)
+
+            # Next 1-emoji fact pushes over 2800 B -> routed cleanly to inbox only, CORE stays <= 3000 B
+            over_res = mm.remember("🌸 extra multibyte")
+            self.assertIn("near its budget", over_res)
+            self.assertLessEqual(len(mm.core_path.read_bytes()), CORE_HARD_LIMIT_BYTES)
+
+    def test_forget_safety_metacharacters_dry_run_tables_prose_and_archive(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            mm = MemoryManager(memory_dir=Path(td) / "memory")
+            mm.ensure_initialized()
+
+            mm.remember("Pattern [a-z] and (test) with * wildcard")
+            (mm.topics_dir / "home.md").write_text(
+                "# Home Devices\n"
+                "Prose note mentioning living room light should never be deleted.\n\n"
+                "| Room | Entity |\n"
+                "| --- | --- |\n"
+                "| Living | light.living_main |\n"
+                "- [2026-12-10] Living bulb flickers at 10%\n",
+                encoding="utf-8",
+            )
+            (mm.archive_dir / "2026-11.md").write_text(
+                "# Archive 2026-11\n- [2026-11-05] Old living bulb note\n",
+                encoding="utf-8",
+            )
+
+            # 1. Regex metacharacters treated literally without crashing
+            for literal in ("[a-z]", "(test)", "*"):
+                cnt, preview = mm.forget(literal, dry_run=True)
+                self.assertGreaterEqual(cnt, 1, f"Failed literal preview for {literal}")
+                self.assertTrue(any(literal in line for line in preview))
+            # Dry-run MUST NOT modify files!
+            self.assertIn("[a-z]", mm.core_path.read_text(encoding="utf-8"))
+
+            # 2. Short keyword (<3 chars) refused on real forget() unless force=True, but dry_run previews
+            cnt_short_real, _ = mm.forget("li")
+            self.assertEqual(cnt_short_real, 0)
+            cnt_short_preview, _ = mm.forget("li", dry_run=True)
+            self.assertGreater(cnt_short_preview, 0)
+
+            # 3. Topics table rows, separator rows, headings & prose are PROTECTED while bullets + archive are removed
+            cnt_living, removed = mm.forget("living")
+            self.assertEqual(cnt_living, 2)  # 1 bullet in topics/home.md + 1 bullet in archive/2026-11.md
+            home_txt = (mm.topics_dir / "home.md").read_text(encoding="utf-8")
+            self.assertIn("# Home Devices", home_txt)
+            self.assertIn("Prose note mentioning living room light", home_txt)
+            self.assertIn("| Living | light.living_main |", home_txt)
+            self.assertIn("| --- | --- |", home_txt)
+            self.assertNotIn("Living bulb flickers", home_txt)
+            self.assertNotIn("Old living bulb note", (mm.archive_dir / "2026-11.md").read_text(encoding="utf-8"))
+
+            # 4. Literal metacharacter real removal works
+            cnt_meta, _ = mm.forget("[a-z]")
+            self.assertGreaterEqual(cnt_meta, 1)
+            self.assertNotIn("[a-z]", mm.core_path.read_text(encoding="utf-8"))
+
+    def test_normalize_repo_url_strips_embedded_credentials(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            embedded_pw = "secret_inline_pw_999"
+            synthetic_url = "https://" + "botuser" + ":" + embedded_pw + "@" + "github.com/example/private-mem.git"
+            mm = MemoryManager(
+                memory_dir=Path(td) / "mem",
+                repo=synthetic_url,
+            )
+            self.assertEqual(mm.repo_url, "https://github.com/example/private-mem.git")
+            self.assertNotIn(embedded_pw, mm.repo_url)
+            self.assertNotIn(embedded_pw, mm.repo)
+            self.assertNotIn(embedded_pw, mm.get_summary())
+            self.assertIn(embedded_pw, mm._extra_secrets)
+
+            # Username-only PAT URL syntax (https://<PAT>@github.com/u/r.git)
+            inline_pat = "ghp" + "_" + "1234567890abcdefghij1234567890abcd"
+            pat_only_url = "https://" + inline_pat + "@" + "github.com/example/private-mem.git"
+            mm2 = MemoryManager(
+                memory_dir=Path(td) / "mem2",
+                repo=pat_only_url,
+            )
+            self.assertEqual(mm2.repo_url, "https://github.com/example/private-mem.git")
+            self.assertEqual(mm2.repo, "https://github.com/example/private-mem.git")
+            self.assertNotIn(inline_pat, mm2.repo)
+            self.assertNotIn(inline_pat, mm2.get_summary())
+            self.assertIn(inline_pat, mm2._extra_secrets)
 
 
 class TestMemoryManagerGitSync(unittest.IsolatedAsyncioTestCase):
@@ -487,6 +660,304 @@ class TestMemoryManagerGitSync(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Saved from worker thread", (verify / "CORE.md").read_text(encoding="utf-8"))
             await mm2.stop()
 
+    async def test_stale_index_lock_interrupted_rebase_and_conflict_marker_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bare = root / "remote.git"
+            bare.mkdir()
+            _git(bare, "init", "--bare", "-b", "main")
+
+            mm = MemoryManager(memory_dir=root / "mem", repo=str(bare), branch="main")
+            mm.ensure_initialized()
+            mm.remember("Base fact")
+            self.assertIn("Memory synced", await mm.sync_now(reason="init"))
+
+            # 1. Stale .git/index.lock (>60s) is automatically cleaned and sync succeeds
+            lock_file = mm.memory_dir / ".git" / "index.lock"
+            lock_file.write_text("stale", encoding="utf-8")
+            old_ts = time.time() - 120.0
+            os.utime(lock_file, (old_ts, old_ts))
+            mm.remember("After stale lock recovery")
+            res_stale = await mm.sync_now(reason="stale-lock")
+            self.assertIn("Memory synced", res_stale)
+            self.assertFalse(lock_file.exists())
+
+            # 2. Fresh .git/index.lock (<60s) is NOT prematurely removed
+            lock_file.write_text("active", encoding="utf-8")
+            mm._recover_interrupted_git_state()
+            self.assertTrue(lock_file.exists())
+            lock_file.unlink()
+
+            # 3. Real interrupted rebase (.git/rebase-merge) is aborted & recovered cleanly
+            peer = root / "peer"
+            _git(root, "clone", str(bare), str(peer))
+            (peer / "topics").mkdir(exist_ok=True)
+            (peer / "topics" / "note.md").write_text("# Note\n- Value: remote-1\n", encoding="utf-8")
+            _git(peer, "add", "-A")
+            _git(peer, "commit", "-m", "peer adds note")
+            _git(peer, "push", "origin", "main")
+
+            # Sync note down first, then diverge on the same line
+            await mm.sync_now(reason="get-note")
+            (peer / "topics" / "note.md").write_text("# Note\n- Value: remote-2\n", encoding="utf-8")
+            _git(peer, "add", "-A")
+            _git(peer, "commit", "-m", "peer edits note")
+            _git(peer, "push", "origin", "main")
+
+            (mm.memory_dir / "topics" / "note.md").write_text("# Note\n- Value: local-2\n", encoding="utf-8")
+            _git(mm.memory_dir, "add", "-A")
+            _git(mm.memory_dir, "commit", "-m", "local edits note")
+            _git(mm.memory_dir, "fetch", "origin", "main")
+            # Intentionally start a failing rebase and leave it interrupted!
+            bad_rebase = subprocess.run(
+                ["git", "rebase", "origin/main"],
+                cwd=str(mm.memory_dir),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(bad_rebase.returncode, 0)
+            self.assertTrue((mm.memory_dir / ".git" / "rebase-merge").exists())
+
+            # Next sync_now recovers from interrupted rebase, merges safely, zero conflict markers anywhere!
+            res_rec = await mm.sync_now(reason="recover-rebase")
+            self.assertIn("Memory synced", res_rec)
+            self.assertFalse((mm.memory_dir / ".git" / "rebase-merge").exists())
+            for md_file in mm.memory_dir.rglob("*.md"):
+                if ".git" in md_file.parts:
+                    continue
+                self.assertNotIn("<<<<<<<", md_file.read_text(encoding="utf-8"), f"Conflict marker in {md_file}")
+
+            # 4. Raw conflict markers left in a dirty file must NEVER be committed/pushed
+            (mm.memory_dir / "topics" / "broken.md").write_text(
+                "<<<<<<< HEAD\nlocal\n=======\nremote\n>>>>>>> origin/main\n", encoding="utf-8"
+            )
+            blocked = await mm.sync_now(reason="marker-guard")
+            self.assertIn("BLOCKED sync: unresolved conflict markers", blocked)
+            await mm.stop()
+
+    async def test_modify_delete_conflict_preserves_remote_content(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bare = root / "remote.git"
+            bare.mkdir()
+            _git(bare, "init", "--bare", "-b", "main")
+
+            mm = MemoryManager(memory_dir=root / "mem", repo=str(bare), branch="main")
+            mm.ensure_initialized()
+            (mm.topics_dir / "ephemeral.md").write_text("# Ephemeral\n- Old entry\n", encoding="utf-8")
+            await mm.sync_now(reason="seed")
+
+            # Peer modifies topics/ephemeral.md and pushes
+            peer = root / "peer"
+            _git(root, "clone", str(bare), str(peer))
+            (peer / "topics" / "ephemeral.md").write_text(
+                "# Ephemeral\n- Important remote update\n", encoding="utf-8"
+            )
+            _git(peer, "add", "-A")
+            _git(peer, "commit", "-m", "peer updates ephemeral")
+            _git(peer, "push", "origin", "main")
+
+            # Local deletes topics/ephemeral.md
+            (mm.topics_dir / "ephemeral.md").unlink()
+            res = await mm.sync_now(reason="mod-del")
+            self.assertIn("Memory synced", res)
+            self.assertFalse((mm.topics_dir / "ephemeral.md").exists())
+
+            backups = list(mm.inbox_dir.glob("conflict-*ephemeral*.md"))
+            self.assertTrue(backups, "Remote modified version must be saved in inbox/conflict-*.md")
+            self.assertIn("Important remote update", backups[0].read_text(encoding="utf-8"))
+            await mm.stop()
+
+    async def test_offline_failure_backoff_recovery_and_alert_dedupe(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bare = root / "remote.git"
+            bare_offline = root / "remote_offline.git"
+            bare.mkdir()
+            _git(bare, "init", "--bare", "-b", "main")
+
+            alerts: list[str] = []
+
+            async def on_alert(msg: str) -> None:
+                alerts.append(msg)
+
+            mm = MemoryManager(memory_dir=root / "mem", repo=str(bare), branch="main")
+            mm._on_alert = on_alert
+            mm.ensure_initialized()
+            mm.remember("Initial online fact")
+            self.assertIn("Memory synced", await mm.sync_now(reason="init"))
+
+            # Simulate offline remote (rename remote away)
+            os.replace(bare, bare_offline)
+            mm.remember("Offline fact queued locally")
+            fail_res = await mm.sync_now(reason="offline")
+            self.assertIn("failed", fail_res.lower())
+            self.assertEqual(mm._consecutive_sync_failures, 1)
+            self.assertGreater(mm._next_retry_ts, time.time())
+
+            # Bring remote back online -> next sync pushes cleanly and clears failure backoff
+            os.replace(bare_offline, bare)
+            ok_res = await mm.sync_now(reason="recovered")
+            self.assertIn("Memory synced", ok_res)
+            self.assertEqual(mm._consecutive_sync_failures, 0)
+            self.assertEqual(mm._next_retry_ts, 0.0)
+
+            # Secret-block alert deduplication: 3 consecutive blocked syncs -> ONLY 1 alert!
+            fake_tok = "123456789" + ":" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890"
+            oops = mm.topics_dir / "bad_secret.md"
+            oops.write_text(f"leaked {fake_tok}\n", encoding="utf-8")
+            for _ in range(3):
+                r = await mm.sync_now(reason="periodic")
+                self.assertIn("BLOCKED", r)
+            self.assertEqual(len(alerts), 1, "Identical secret block must alert only once until resolved")
+            self.assertIn("/forget", alerts[0])
+
+            # Resolve secret -> clean sync resets dedupe -> new secret alerts again!
+            oops.unlink()
+            self.assertIn("already up to date", (await mm.sync_now(reason="clean")).lower())
+
+            oops2 = mm.topics_dir / "bad_secret_2.md"
+            oops2.write_text(f"leaked again {fake_tok}\n", encoding="utf-8")
+            self.assertIn("BLOCKED", await mm.sync_now(reason="second-incident"))
+            self.assertEqual(len(alerts), 2)
+            await mm.stop()
+
+    async def test_clone_crash_safety_restores_original_memory(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bare = root / "remote.git"
+            bare.mkdir()
+            _git(bare, "init", "--bare", "-b", "main")
+
+            mem_dir = root / "mem"
+            mem_dir.mkdir()
+            (mem_dir / "CORE.md").write_text("# Core Memory\n- Precious local note\n", encoding="utf-8")
+
+            mm = MemoryManager(memory_dir=mem_dir, repo=str(bare), branch="main")
+            with mock.patch("memory_sync.shutil.move", side_effect=OSError("simulated disk error")):
+                with self.assertRaises(OSError):
+                    mm._attach_or_clone_remote()
+
+            # Original memory_dir & CORE.md must be completely intact!
+            self.assertTrue((mem_dir / "CORE.md").exists())
+            self.assertIn("Precious local note", (mem_dir / "CORE.md").read_text(encoding="utf-8"))
+            await mm.stop()
+
+    async def test_dream_lifecycle_busy_empty_failure_mode_timeout_and_sync_exclusion(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mem_dir = root / "mem"
+            now_hour = datetime.now().hour
+            mm = MemoryManager(
+                memory_dir=mem_dir,
+                dream_hour=now_hour,
+                dream_model="gemini-4-hydrogen-medium",
+                agy_mode="auto",
+            )
+            mm.ensure_initialized()
+
+            # 1. Skipped when busy
+            mm._is_busy = lambda: True
+            mm.remember("Pending fact")
+            with mock.patch.object(mm, "run_dream_now", new_callable=mock.AsyncMock) as mock_dream:
+                await mm._maybe_run_scheduled_maintenance("/usr/local/bin/agy", str(root))
+                mock_dream.assert_not_called()
+
+            # 2. Skipped when inbox is empty & CORE under cap (marks today so won't re-run)
+            mm._is_busy = lambda: False
+            mm.forget("Pending fact")
+            with mock.patch.object(mm, "run_dream_now", new_callable=mock.AsyncMock) as mock_dream:
+                await mm._maybe_run_scheduled_maintenance("/usr/local/bin/agy", str(root))
+                mock_dream.assert_not_called()
+            self.assertEqual(mm._last_dream_date, datetime.now().strftime("%Y-%m-%d"))
+
+            # 3. Failed dream still marks attempt date so second check in same hour won't hammer CPU
+            mm._last_dream_date = ""
+            mm.remember("Another pending fact")
+            fail_proc = mock.AsyncMock()
+            fail_proc.returncode = 1
+            fail_proc.communicate.return_value = (b"", b"model quota error")
+            with mock.patch("asyncio.create_subprocess_exec", return_value=fail_proc) as mocked_exec:
+                await mm._maybe_run_scheduled_maintenance("/usr/local/bin/agy", str(root))
+                # agy_mode="auto" must pass --mode auto, NOT --dangerously-skip-permissions
+                cmd_args = mocked_exec.call_args.args
+                self.assertIn("--mode", cmd_args)
+                self.assertIn("auto", cmd_args)
+                self.assertNotIn("--dangerously-skip-permissions", cmd_args)
+                # Second call in the same day must NOT re-attempt
+                await mm._maybe_run_scheduled_maintenance("/usr/local/bin/agy", str(root))
+                self.assertEqual(mocked_exec.call_count, 1)
+
+            # 4. Timeout kills subprocess cleanly and resets _dreaming=False
+            timeout_proc = mock.AsyncMock()
+            timeout_proc.communicate = mock.AsyncMock(side_effect=asyncio.TimeoutError())
+            timeout_proc.kill = mock.Mock()
+            timeout_proc.wait = mock.AsyncMock(return_value=-9)
+            with mock.patch("asyncio.create_subprocess_exec", return_value=timeout_proc):
+                res = await mm.run_dream_now("/usr/local/bin/agy", str(root), timeout_sec=1)
+            self.assertIn("timed out", res)
+            timeout_proc.kill.assert_called_once()
+            timeout_proc.wait.assert_awaited_once()
+            self.assertFalse(mm._dreaming)
+
+            # 5. Debounced schedule_push skips while _dreaming is True
+            bare = root / "dream_sync.git"
+            bare.mkdir()
+            _git(bare, "init", "--bare", "-b", "main")
+            mm_sync = MemoryManager(memory_dir=root / "mem_sync", repo=str(bare), branch="main")
+            mm_sync.ensure_initialized()
+            mm_sync.remember("Fact during dream")
+            mm_sync._dreaming = True
+            with mock.patch.object(mm_sync, "sync_now", new_callable=mock.AsyncMock) as spy:
+                mm_sync.schedule_push(reason="during-dream", delay_sec=0.05)
+                await asyncio.sleep(0.15)
+                spy.assert_not_called()
+            mm_sync._dreaming = False
+            await mm_sync.stop()
+
+    async def test_offloop_memory_ops_do_not_block_event_loop_while_git_lock_held(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            mm = MemoryManager(memory_dir=Path(td) / "mem")
+            mm.ensure_initialized()
+
+            lock_acquired = threading.Event()
+            release_lock = threading.Event()
+
+            def _hold_git_lock() -> None:
+                with mm._git_lock:
+                    lock_acquired.set()
+                    release_lock.wait(timeout=2.0)
+
+            holder = threading.Thread(target=_hold_git_lock, daemon=True)
+            holder.start()
+            self.assertTrue(lock_acquired.wait(timeout=1.0))
+
+            max_lag_ms = 0.0
+            stop_probe = asyncio.Event()
+
+            async def _lag_probe() -> None:
+                nonlocal max_lag_ms
+                interval = 0.02
+                while not stop_probe.is_set():
+                    t0 = time.monotonic()
+                    await asyncio.sleep(interval)
+                    lag = (time.monotonic() - t0 - interval) * 1000.0
+                    if lag > max_lag_ms:
+                        max_lag_ms = lag
+
+            probe_task = asyncio.create_task(_lag_probe())
+            remember_task = asyncio.create_task(asyncio.to_thread(mm.remember, "Non-blocking fact"))
+            await asyncio.sleep(0.25)
+            release_lock.set()
+            res = await remember_task
+            stop_probe.set()
+            await probe_task
+            holder.join(timeout=1.0)
+
+            self.assertIn("Saved to core memory", res)
+            self.assertLess(max_lag_ms, 100.0, f"Event loop blocked for {max_lag_ms:.1f}ms while _git_lock held!")
+
 
 class _MockHAHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -494,6 +965,10 @@ class _MockHAHandler(http.server.BaseHTTPRequestHandler):
     connection_ids: set[int] = set()
     states_map: dict[str, dict] = {}
     last_service_call: tuple[str, dict] | None = None
+    request_log: list[tuple[str, str]] = []
+    override_status: int | None = None
+    override_body: bytes | None = None
+    empty_service_response: bool = False
 
     def log_message(self, format: str, *args: object) -> None:
         return  # Keep test output clean
@@ -515,6 +990,10 @@ class _MockHAHandler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802
         self.connection_ids.add(id(self.connection))
+        self.request_log.append(("GET", self.path))
+        if self.override_status is not None:
+            self._send_bytes(self.override_status, self.override_body or b"error", "text/html")
+            return
         if not self._check_auth():
             return
         if self.path == "/api/":
@@ -567,6 +1046,10 @@ class _MockHAHandler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         self.connection_ids.add(id(self.connection))
+        self.request_log.append(("POST", self.path))
+        if self.override_status is not None:
+            self._send_bytes(self.override_status, self.override_body or b"error", "text/html")
+            return
         if not self._check_auth():
             return
         length = int(self.headers.get("Content-Length", "0"))
@@ -588,7 +1071,10 @@ class _MockHAHandler(http.server.BaseHTTPRequestHandler):
                         self.states_map[eid]["attributes"]["brightness"] = round(payload["brightness_pct"] * 255 / 100)
                 elif "turn_off" in self.path:
                     self.states_map[eid]["state"] = "off"
-                self._send_bytes(200, json.dumps([self.states_map[eid]]).encode())
+                if self.empty_service_response:
+                    self._send_bytes(200, b"[]")
+                else:
+                    self._send_bytes(200, json.dumps([self.states_map[eid]]).encode())
             else:
                 self._send_bytes(200, b"[]")
         else:
@@ -611,7 +1097,11 @@ class TestHACtl(unittest.TestCase):
 
     def setUp(self) -> None:
         _MockHAHandler.connection_ids.clear()
+        _MockHAHandler.request_log.clear()
         _MockHAHandler.last_service_call = None
+        _MockHAHandler.override_status = None
+        _MockHAHandler.override_body = None
+        _MockHAHandler.empty_service_response = False
         _MockHAHandler.states_map = {
             "light.living_main": {
                 "entity_id": "light.living_main",
@@ -732,7 +1222,7 @@ class TestHACtl(unittest.TestCase):
             # Simulate dropped idle socket by closing underlying socket while keeping _conn reference
             assert client._conn is not None
             client._conn.close()
-            # Force RemoteDisconnected on next request, then transparent reconnect succeeds
+            # Force RemoteDisconnected on GET -> transparent single reconnect succeeds
             with mock.patch.object(
                 client._conn, "request", side_effect=ha_ctl.http.client.RemoteDisconnected("closed")
             ):
@@ -741,7 +1231,7 @@ class TestHACtl(unittest.TestCase):
 
         # Multi-entity comma-separated call verifies both targets
         code, out, err = ha_ctl.run_cli(
-            ["call", "homeassistant", "turn_off", "light.living_main,climate.living_ac"],
+            ["call", "homeassistant", "turn_off", "light.living_main,climate.living_ac", "--no-wait"],
             base_url=self.base_url,
             token=tok,
         )
@@ -757,6 +1247,188 @@ class TestHACtl(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertNotIn(secret_ha_tok, err)
         self.assertIn("[REDACTED]", err)
+
+    def test_post_never_retried_and_restart_no_verify(self) -> None:
+        tok = _MockHAHandler.expected_token
+        # POST must NEVER be retried on RemoteDisconnected (prevents duplicate toggle/lock/restart!)
+        with ha_ctl.HAClient(base_url=self.base_url, token=tok) as client:
+            client._connect()
+            assert client._conn is not None
+            post_calls = 0
+
+            def _boom(*_args: object, **_kwargs: object) -> None:
+                nonlocal post_calls
+                post_calls += 1
+                raise ha_ctl.http.client.RemoteDisconnected("dropped mid-POST")
+
+            with mock.patch.object(client._conn, "request", side_effect=_boom):
+                with self.assertRaises(RuntimeError):
+                    client.request("POST", "/services/light/toggle", {"entity_id": "light.living_main"})
+            self.assertEqual(post_calls, 1, "Non-idempotent POST must never be retried!")
+
+        # homeassistant.restart -: exactly 1 POST, 0 GET verifies
+        _MockHAHandler.request_log.clear()
+        code, out, err = ha_ctl.run_cli(
+            ["call", "homeassistant", "restart", "-"],
+            base_url=self.base_url,
+            token=tok,
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out.strip(), "OK homeassistant.restart")
+        self.assertEqual(_MockHAHandler.request_log, [("POST", "/api/services/homeassistant/restart")])
+
+        # --no-verify skips GET verification
+        _MockHAHandler.request_log.clear()
+        code, out, err = ha_ctl.run_cli(
+            ["call", "light", "turn_on", "light.living_main", "--no-verify"],
+            base_url=self.base_url,
+            token=tok,
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out.strip(), "OK light.turn_on")
+        self.assertEqual(_MockHAHandler.request_log, [("POST", "/api/services/light/turn_on")])
+
+    def test_settle_wait_async_zigbee_and_explicit_wait_flags(self) -> None:
+        tok = _MockHAHandler.expected_token
+        # Async Zigbee/Wi-Fi device: POST returns [] -> default call sleeps 0.35s then reads back fresh state
+        _MockHAHandler.empty_service_response = True
+        with mock.patch("ha_ctl.time.sleep") as mock_sleep:
+            code, out, err = ha_ctl.run_cli(
+                ["call", "light", "turn_on", "light.living_main"],
+                base_url=self.base_url,
+                token=tok,
+            )
+            self.assertEqual(code, 0, err)
+            self.assertIn("light.living_main\ton", out)
+            mock_sleep.assert_called_once_with(ha_ctl.DEFAULT_CALL_WAIT_SEC)
+
+        # --no-wait skips sleep even when service_resp is empty
+        with mock.patch("ha_ctl.time.sleep") as mock_sleep:
+            code, out, err = ha_ctl.run_cli(
+                ["call", "light", "turn_off", "light.living_main", "--no-wait"],
+                base_url=self.base_url,
+                token=tok,
+            )
+            self.assertEqual(code, 0, err)
+            self.assertIn("light.living_main\toff", out)
+            mock_sleep.assert_not_called()
+
+        # --wait 0 skips sleep
+        with mock.patch("ha_ctl.time.sleep") as mock_sleep:
+            code, _, err = ha_ctl.run_cli(
+                ["call", "light", "turn_on", "light.living_main", "--wait", "0"],
+                base_url=self.base_url,
+                token=tok,
+            )
+            self.assertEqual(code, 0, err)
+            mock_sleep.assert_not_called()
+
+        # Explicit --wait 0.15 sleeps even when service_resp already includes the entity
+        _MockHAHandler.empty_service_response = False
+        with mock.patch("ha_ctl.time.sleep") as mock_sleep:
+            code, _, err = ha_ctl.run_cli(
+                ["call", "light", "turn_on", "light.living_main", "--wait=0.15"],
+                base_url=self.base_url,
+                token=tok,
+            )
+            self.assertEqual(code, 0, err)
+            mock_sleep.assert_called_once_with(0.15)
+
+    def test_camera_attribute_redaction_and_states_cap(self) -> None:
+        tok = _MockHAHandler.expected_token
+        _MockHAHandler.states_map["camera.front_door"] = {
+            "entity_id": "camera.front_door",
+            "state": "streaming",
+            "last_changed": "2026-12-13T10:00:00Z",
+            "attributes": {
+                "friendly_name": "Front Door Camera",
+                "access_token": "cam_secret_access_tok_9999",
+                "entity_picture": "/api/camera_proxy/camera.front_door?token=pic_secret_8888&width=640",
+                "stream_password": "cam_password_7777",
+                "nested": {"api_key": "nested_key_6666"},
+            },
+        }
+        code, out, err = ha_ctl.run_cli(["get", "camera.front_door"], base_url=self.base_url, token=tok)
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("cam_secret_access_tok_9999", out)
+        self.assertNotIn("pic_secret_8888", out)
+        self.assertNotIn("cam_password_7777", out)
+        self.assertNotIn("nested_key_6666", out)
+        parsed = json.loads(out)
+        self.assertEqual(parsed["attributes"]["access_token"], "[REDACTED]")
+        self.assertIn("token=[REDACTED]", parsed["attributes"]["entity_picture"])
+        self.assertEqual(parsed["attributes"]["stream_password"], "[REDACTED]")
+        self.assertEqual(parsed["attributes"]["nested"]["api_key"], "[REDACTED]")
+
+        # States cap at 300 by default, customizable via --limit
+        for idx in range(320):
+            eid = f"sensor.bulk_{idx:03d}"
+            _MockHAHandler.states_map[eid] = {
+                "entity_id": eid,
+                "state": str(idx),
+                "attributes": {"friendly_name": f"Bulk {idx}"},
+            }
+        code, out, err = ha_ctl.run_cli(["states"], base_url=self.base_url, token=tok)
+        self.assertEqual(code, 0, err)
+        lines = out.strip().splitlines()
+        self.assertEqual(len(lines), 301)  # 300 entities + truncation notice
+        self.assertIn("showing 300 of", lines[-1])
+
+        code, out5, err = ha_ctl.run_cli(["states", "sensor", "--limit", "5"], base_url=self.base_url, token=tok)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(out5.strip().splitlines()), 6)
+
+        code, out_all, err = ha_ctl.run_cli(["states", "sensor", "--limit=0"], base_url=self.base_url, token=tok)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(out_all.strip().splitlines()), 320)
+
+    def test_502_503_non_json_200_bad_json_domain_dash_and_errors_args(self) -> None:
+        tok = _MockHAHandler.expected_token
+
+        # 502 / 503 during HA Core restart -> friendly message
+        for bad_code in (502, 503):
+            _MockHAHandler.override_status = bad_code
+            _MockHAHandler.override_body = b"<html>502 Bad Gateway</html>"
+            code, _, err = ha_ctl.run_cli(["status"], base_url=self.base_url, token=tok)
+            self.assertEqual(code, 1)
+            self.assertIn("restarting", err.lower())
+
+        # HTTP 200 with non-JSON body
+        _MockHAHandler.override_status = 200
+        _MockHAHandler.override_body = b"<html>Unexpected HTML</html>"
+        code, _, err = ha_ctl.run_cli(["status"], base_url=self.base_url, token=tok)
+        self.assertEqual(code, 1)
+        self.assertIn("non-JSON", err)
+
+        _MockHAHandler.override_status = None
+        _MockHAHandler.override_body = None
+
+        # Bad JSON extra & non-object JSON extra
+        code, _, err = ha_ctl.run_cli(["call", "light", "turn_on", "light.living_main", "{bad"], base_url=self.base_url, token=tok)
+        self.assertEqual(code, 1)
+        self.assertIn("Invalid json_extra", err)
+
+        code, _, err = ha_ctl.run_cli(["call", "light", "turn_on", "light.living_main", "[1,2]"], base_url=self.base_url, token=tok)
+        self.assertEqual(code, 1)
+        self.assertIn("JSON object", err)
+
+        # Domain-wide '-' with entity_id list inside json_extra
+        code, out, err = ha_ctl.run_cli(
+            ["call", "light", "turn_on", "-", '{"entity_id": ["light.living_main"]}', "--no-wait"],
+            base_url=self.base_url,
+            token=tok,
+        )
+        self.assertEqual(code, 0, err)
+        self.assertIn("light.living_main", out)
+
+        # Non-integer `errors abc` & invalid `--wait nope` -> exit 2
+        code, _, err = ha_ctl.run_cli(["errors", "abc"], base_url=self.base_url, token=tok)
+        self.assertEqual(code, 2)
+        self.assertIn("Usage:", err)
+
+        code, _, err = ha_ctl.run_cli(["call", "light", "turn_on", "light.living_main", "--wait", "nope"], base_url=self.base_url, token=tok)
+        self.assertEqual(code, 2)
+        self.assertIn("--wait", err)
 
 
 if __name__ == "__main__":

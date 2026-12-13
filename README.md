@@ -1,27 +1,27 @@
-# Antigravity Telegram Bridge — Home Assistant OS Add-on (v2.0.0)
+# Antigravity Telegram Bridge — Home Assistant OS Add-on (v2.0.1)
 
 Run **Google Antigravity CLI (`agy`)** directly on **64-bit Home Assistant OS** (Raspberry Pi 3/4/5 `aarch64` or `amd64`) and chat with it from **Telegram** — with full **Telegram Bot API 10.5 AI Agents** support, low-latency streaming & session pre-warming, a refined **steward/butler persona**, **persistent cross-conversation memory** (with bi-directional private GitHub sync), and single-call local **Home Assistant** control via the Supervisor API.
 
-## Key Features (v2.0.0)
+## Key Features (v2.0.1)
 
 - **Telegram Bot API 10.5 AI Agents:**
-  - **Live Streaming Drafts & Native Stop:** Streams partial replies in real time via `sendRichMessageDraft` / `sendMessageDraft` with `<tg-thinking>` tool activity indicators and a native **Stop** button (`stopped_message_generation`).
-  - **Rich Messages & Safe HTML:** Automatically uses `sendRichMessage` (tables, headings, task lists, math, up to 32,768 chars) when helpful, with clean Markdown-to-Telegram HTML conversion, tag-safe splitting, `file://` URI sanitization, and plain-text fallback.
-  - **Private-Chat Topics & Forum Supergroups:** Per-`(chat_id, message_thread_id)` isolated sessions, optional private-chat topic sidebar, and `/topic` management.
-  - **Group Chat Support & Processing Reactions:** Configurable `group_mode` (`mention` | `all` | `off`), optional `allowed_group_ids`, configurable processing emoji reaction via `setMessageReaction` (e.g. `👀` or `🫡`, automatically cleared or updated on completion), and **ephemeral group commands** (`is_ephemeral: true`) so `/status`, `/model`, `/effort`, and `/memory` never leak private details into group chats.
-  - **Rich Media Inputs:** Handles photos, documents, voice/audio, video, stickers, locations, contacts, polls, checklists, quotes, replies, inbound rich messages, and album batches (`media_group_id`) staged safely in `.telegram_inbox/`.
-  - **Interactive Controls & Opt-In Agent Modes:** Inline buttons for `/model` and `/effort`, plus opt-in **Guest Mode**, **Inline Mode**, **Telegram Business Secretary Mode**, and **Bot-to-Bot** communication (with loop guards).
-- **Low-Latency Architecture:**
-  - Persistent HTTP/1.1 keep-alive connection pooling (`TCP_NODELAY`) to `api.telegram.org` (zero third-party Python dependencies — stdlib only).
-  - Asynchronous `agy` session pre-warming on startup and after `/new`, plus LRU session eviction with automatic `--conversation` resume across restarts (`/data/home/state.json`).
+  - **Live Streaming Drafts & Native Stop:** Decoupled non-blocking flusher streams partial replies in real time via `sendRichMessageDraft` / `sendMessageDraft` with `<tg-thinking>` tool progress and a native **Stop** button (`stopped_message_generation`, preserving conversation context).
+  - **Rich Messages & Safe HTML:** Automatically uses `sendRichMessage` (tables, headings, task lists, math, up to 32,768 chars) when helpful, with UTF-16-aware splitting, safe Markdown-to-Telegram HTML conversion, `file://` URI sanitization, and automatic plain-text fallback.
+  - **Private-Chat Topics & Forum Supergroups:** Per-`(chat_id, message_thread_id)` isolated sessions (only treating `message_thread_id` as a topic when `is_topic_message` is true or in private chats), optional topic sidebar, and `/topic` management.
+  - **Group Chat Support & Processing Reactions:** Configurable `group_mode` (`mention` | `all` | `off`), optional `allowed_group_ids`, configurable processing emoji reaction via `setMessageReaction` (e.g. `👀` or `🫡`, automatically cleared or updated on completion), and **ephemeral group commands** (`is_ephemeral: true`) so `/status`, `/model`, `/effort`, and `/memory` never leak private details into groups.
+  - **Rich Media Inputs & Rapid-Fire Resilience:** Handles photos, documents, voice/audio, video, stickers, locations, contacts, polls, checklists, quotes, replies, inbound rich messages, and album batches (`media_group_id`) staged safely in `.telegram_inbox/`, with untrusted-content delimiters, per-session ordering, and one-tap **Retry** on transient errors.
+  - **Interactive Controls & Hardened Opt-In Agent Modes:** Inline buttons for `/model`, `/effort`, and safe `/forget` confirmations, plus opt-in **Guest Mode**, **Inline Mode**, isolated **Telegram Business Secretary Mode** (separate `biz:` namespace, stripped `$SUPERVISOR_TOKEN`, no private memory exposure), and **Bot-to-Bot** communication (loop guards + privileged command restriction).
+- **Low-Latency & Reliability Architecture:**
+  - Persistent HTTP/1.1 keep-alive connection pooling (`TCP_NODELAY`) to `api.telegram.org` (zero third-party Python dependencies — stdlib only), startup `getMe` retry with backoff, configurable idle turn watchdog (`turn_timeout_sec`), and fast graceful `SIGTERM` shutdown (`timeout: 30`).
+  - Asynchronous `agy` session pre-warming on startup and after `/new` or `/stop`, plus LRU session eviction with automatic `--conversation` resume across restarts (`/data/home/state.json`).
   - Fast model presets (`/model fast|balanced|smart|deep|max|orchestrator`), one-shot `/fast` and `/deep` commands, and `/compact` context compaction.
-  - Baked-in `/usr/local/bin/ha-ctl` CLI helper that executes Home Assistant service calls and verifies post-action state in a single `<50ms` local call.
+  - Baked-in `/usr/local/bin/ha-ctl` CLI helper that executes Home Assistant service calls (never retrying non-idempotent POST calls), settles & verifies post-action state (`--wait` / `--no-wait`), and redacts sensitive attributes such as camera `access_token`s.
 - **Default Butler Persona (`butler` | `neutral` | `custom`):**
   - Default steward persona blending **Watari** (*Death Note*), **Sebas Tian** (*Overlord*), and **Sebastian Michaelis** (*Kuroshitsuji*) — calm, concise, relentlessly thorough on your behalf, and strictly discreet in group chats.
   - Switchable to `neutral` or `custom` (editable `/data/home/workspace/PERSONA.md`, no rebuild required).
 - **Persistent Cross-Conversation Memory & Git Sync:**
   - Survives `/new`, restarts, and add-on upgrades in `/data/home/workspace/memory/` (`CORE.md` ≤ 3 KB always-on ledger, `topics/*.md`, append-only `inbox/`, `archive/`).
-  - Zero-LLM instant `/remember`, `/forget`, and `/memory` commands, optional off-peak nightly consolidation ("dreaming"), pre-push secret scanner, and conflict-safe bi-directional sync with a private GitHub repository shared across Antigravity Cloud, Desktop App, CLI, and IDE.
+  - Zero-LLM instant `/remember`, safe `/forget` (literal matching + confirmation for broad deletes), and `/memory` commands, optional off-peak nightly consolidation ("dreaming"), automatic stale git-lock & rebase recovery, deduplicated pre-push secret-block alerts, and conflict-safe bi-directional sync with a private GitHub repository shared across Antigravity Cloud, Desktop App, CLI, and IDE.
 
 ## Requirements
 
@@ -50,7 +50,7 @@ Run **Google Antigravity CLI (`agy`)** directly on **64-bit Home Assistant OS** 
    - **`allowed_user_ids`**: Comma-separated numeric Telegram user IDs (the first ID is treated as the primary owner)
    - **`owner_name`** *(optional)*: Your first name (used by the butler persona in private DMs, e.g. `Master <Name>`; leave blank for `Sir`)
    - **`agy_model`** *(optional)*: Recommended fast flagship default is `gemini-4-neon-low` (or leave blank for CLI default; switch anytime in Telegram via `/model`)
-   - **`enable_ha_skill`**: `true` (gives `agy` fast local Home Assistant control via `/usr/local/bin/ha-ctl` and `http://supervisor/core/api` + `$SUPERVISOR_TOKEN` — no hardcoded tokens)
+   - **`enable_ha_skill`**: `true` (gives `agy` fast local Home Assistant control via `/usr/local/bin/ha-ctl` and `http://supervisor/core/api` + `$SUPERVISOR_TOKEN` — no hardcoded tokens; setting `false` cleanly removes the managed skill)
 2. Click **Save**, open the **Info** tab, enable **Start on boot** & **Watchdog**, and click **Start**.
 3. Click **Open Web UI** (Ingress terminal inside Home Assistant) and run:
    ```bash
@@ -69,7 +69,7 @@ Run **Google Antigravity CLI (`agy`)** directly on **64-bit Home Assistant OS** 
 | `agy_mode` | `"auto"` | Permission mode: `auto`, `turbo`, `accept-edits`, `plan`, `default` |
 | `agy_model` | `""` | Optional default model slug (e.g. `gemini-4-neon-low`, `gemini-4-hydrogen-low`) |
 | `agy_effort` | `""` | Optional reasoning effort (`low`, `medium`, `high`, `xhigh`; omitted for effort-suffixed or Orchestrator slugs) |
-| `enable_ha_skill` | `true` | Sync the local Home Assistant Supervisor API skill (`ha-ctl` + REST) on startup |
+| `enable_ha_skill` | `true` | Sync the local Home Assistant Supervisor API skill (`ha-ctl` + REST) on startup (removes it when `false`) |
 | `log_level` | `"INFO"` | `DEBUG`, `INFO`, `WARNING`, `ERROR` |
 | `persona_style` | `"butler"` | `butler` (default Watari/Sebas/Sebastian steward), `neutral`, or `custom` |
 | `owner_name` | `""` | Optional owner name for DM address (`Master <Name>`); defaults to `Sir` when empty |
@@ -83,13 +83,14 @@ Run **Google Antigravity CLI (`agy`)** directly on **64-bit Home Assistant OS** 
 | `enable_private_topics` | `true` | Enable private-chat topics & topic sidebar (via `setMySettings`) |
 | `enable_guest_mode` | `false` | Opt-in Bot API 10.0 Guest Mode (summon `@bot` without adding; authorized callers only) |
 | `enable_inline_mode` | `false` | Opt-in Inline Mode (`@bot <query>`) for authorized users |
-| `enable_business_mode` | `false` | Opt-in Telegram Business Secretary Mode |
-| `allow_bot_to_bot` | `false` | Opt-in Bot-to-Bot communication (requires `allowed_bot_ids`; includes loop guard) |
+| `enable_business_mode` | `false` | Opt-in isolated Telegram Business Secretary Mode (`biz:` namespace, no HA token or owner memory) |
+| `allow_bot_to_bot` | `false` | Opt-in Bot-to-Bot communication (requires `allowed_bot_ids`; loop guard + no privileged commands) |
 | `allowed_bot_ids` | `""` | Comma-separated numeric bot IDs permitted when `allow_bot_to_bot: true` |
 | `auto_configure_bot_settings` | `true` | Sync bot capability flags automatically via Bot API 10.5 `setMySettings` on startup |
 | `prewarm_sessions` | `1` | Pre-warm `0`–`4` idle `agy` processes to eliminate first-turn cold start |
 | `max_live_sessions` | `4` | Max concurrent live `agy` processes (`1`–`8`; LRU eviction preserves `conversation_id`) |
 | `session_idle_timeout_min` | `60` | Evict idle `agy` subprocesses after N minutes (`5`–`1440`; resumes transparently) |
+| `turn_timeout_sec` | `300` | Idle stdout watchdog timeout in seconds (`30`–`3600`) to recover from wedged turns cleanly |
 | `memory_sync_repo` | `""` | Private GitHub repo (`owner/repo`) for bi-directional memory sync (empty = local-only) |
 | `memory_sync_token` | `""` | Fine-grained GitHub PAT scoped **only** to `memory_sync_repo` (`Contents: Read & write`) |
 | `memory_sync_branch` | `"main"` | Git branch for memory sync |
@@ -101,7 +102,7 @@ Run **Google Antigravity CLI (`agy`)** directly on **64-bit Home Assistant OS** 
 
 - `/start`, `/help` — Welcome message and command guide
 - `/new` — Start a fresh conversation (keeps persistent memory intact) and pre-warm the next session
-- `/stop` — Cancel an active generation or reset a stuck session
+- `/stop` — Cancel an active generation cleanly (preserving conversation context) or reset a stuck session
 - `/status` — Show active session, model, effort, topic, latency stats, and memory summary *(ephemeral in groups)*
 - `/topic <name>` — Create a private-chat or forum topic (`/topic rename <name>`, `/topic delete`)
 - `/model [preset|slug]` — View or switch models with interactive buttons (`fast`, `balanced`, `smart`, `deep`, `max`, `orchestrator`) *(ephemeral in groups)*
@@ -110,7 +111,7 @@ Run **Google Antigravity CLI (`agy`)** directly on **64-bit Home Assistant OS** 
 - `/compact [focus]` — Compact long conversation context to keep latency low
 - `/memory [search <q> | topics | sync | dream]` — Inspect, search, sync, or consolidate persistent memory *(ephemeral in groups)*
 - `/remember <fact>` — Instantly save a durable fact to persistent memory (active on the next turn)
-- `/forget <keyword>` — Remove matching entries from persistent memory
+- `/forget [--force] <keyword>` — Safely remove matching entries from persistent memory (previews & asks confirmation for broad deletes; note that prior git commits retain historical versions)
 
 ## Customizing Persona (`PERSONA.md`)
 
@@ -142,5 +143,5 @@ Share one persistent memory ledger across your Home Assistant Telegram bot and a
 
 - All Antigravity credentials, state, persona overrides, skills, and memory files persist in `/data/home` across restarts, upgrades, and Home Assistant backups.
 - The Web UI terminal runs strictly behind **Home Assistant Ingress** (no LAN port is exposed).
-- Only Telegram users listed in `allowed_user_ids` can invoke the bot (including in groups, callbacks, inline queries, and guest mode).
-- `memory_sync_token` is passed via an ephemeral `0700` `GIT_ASKPASS` helper (never written to `.git/config`), and a built-in **pre-push secret scanner** blocks commits containing Telegram tokens, JWTs, GitHub PATs, API keys, or `$SUPERVISOR_TOKEN`.
+- Only Telegram users listed in `allowed_user_ids` can invoke the bot (including in groups, callbacks, inline queries, and guest mode). Bot-to-bot callers cannot run privileged or memory-mutating commands, and Business Mode sessions are isolated from owner memory and `$SUPERVISOR_TOKEN`.
+- `TELEGRAM_BOT_TOKEN` and `MEMORY_SYNC_TOKEN` are stripped from `agy` child processes; `memory_sync_token` is passed via an ephemeral `0700` `GIT_ASKPASS` helper (never written to `.git/config`), and a built-in **pre-push secret scanner** blocks commits containing Telegram tokens, JWTs, GitHub PATs, API keys, or `$SUPERVISOR_TOKEN`.
