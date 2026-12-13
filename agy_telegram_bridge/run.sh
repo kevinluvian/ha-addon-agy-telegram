@@ -5,9 +5,10 @@ OPTIONS_FILE="/data/options.json"
 
 # Persist all Antigravity credentials, settings, skills, and workspace in /data (survives rebuilds/restarts)
 export HOME="/data/home"
-export PATH="/root/.local/bin:${PATH}"
-export AGY_BIN="/root/.local/bin/agy"
+export PATH="/usr/local/bin:/root/.local/bin:${PATH}"
+export AGY_BIN="/usr/local/bin/agy"
 export AGY_WORKDIR="/data/home/workspace"
+export AGY_CLI_DISABLE_AUTO_UPDATE=true
 
 mkdir -p "${HOME}/.gemini/skills" "${AGY_WORKDIR}"
 
@@ -15,7 +16,8 @@ mkdir -p "${HOME}/.gemini/skills" "${AGY_WORKDIR}"
 if [ ! -f "${HOME}/.bashrc" ]; then
   cat > "${HOME}/.bashrc" <<'EOF'
 export HOME="/data/home"
-export PATH="/root/.local/bin:${PATH}"
+export PATH="/usr/local/bin:/root/.local/bin:${PATH}"
+export AGY_CLI_DISABLE_AUTO_UPDATE=true
 cd /data/home/workspace 2>/dev/null || true
 echo ""
 echo "=== Antigravity Telegram Bridge (HAOS Add-on) ==="

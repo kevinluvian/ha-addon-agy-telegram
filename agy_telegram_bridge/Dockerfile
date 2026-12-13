@@ -1,8 +1,9 @@
-ARG BUILD_FROM=debian:bookworm-slim
-FROM ${BUILD_FROM}
+FROM debian:bookworm-slim
 
 ENV DEBIAN_FRONTEND=noninteractive
 ENV PYTHONUNBUFFERED=1
+ENV LANG=C.UTF-8
+ENV AGY_CLI_DISABLE_AUTO_UPDATE=true
 
 # Debian Bookworm provides glibc 2.36 (required by Antigravity CLI; Alpine/musl is not supported)
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -10,10 +11,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
     git \
+    gzip \
     jq \
     procps \
     python3 \
+    tar \
+    unzip \
+    xz-utils \
     && rm -rf /var/lib/apt/lists/*
+
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 # Install static ttyd 1.7.7 binary (for one-time interactive `agy` sign-in via HA Ingress Web UI)
 RUN set -eux; \
@@ -26,12 +33,13 @@ RUN set -eux; \
     curl -fsSL "https://github.com/tsl0922/ttyd/releases/download/1.7.7/ttyd.${TTYD_ARCH}" -o /usr/local/bin/ttyd; \
     chmod +x /usr/local/bin/ttyd
 
-# Install Google Antigravity CLI (agy) into /root/.local/bin
+# Install Google Antigravity CLI (agy) into /root/.local/bin and symlink to /usr/local/bin/agy
 RUN curl -fsSL https://antigravity.google/cli/install.sh | bash \
     && chmod -R a+rX /root/.local \
-    && /root/.local/bin/agy --version
+    && ln -sf /root/.local/bin/agy /usr/local/bin/agy \
+    && /usr/local/bin/agy --version
 
-ENV PATH="/root/.local/bin:${PATH}"
+ENV PATH="/usr/local/bin:/root/.local/bin:${PATH}"
 
 WORKDIR /app
 COPY bot.py /app/bot.py
