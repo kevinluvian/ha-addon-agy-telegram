@@ -1,5 +1,5 @@
 name: "Antigravity Telegram Bridge"
-version: "1.0.1"
+version: "1.0.2"
 slug: "agy_telegram_bridge"
 description: "Chat with Google Antigravity CLI (agy) via Telegram, with optional local Home Assistant control"
 arch:

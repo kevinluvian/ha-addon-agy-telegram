@@ -32,7 +32,7 @@ read_opt() {
   local key="$1"
   local default="${2:-}"
   if [ -f "${OPTIONS_FILE}" ]; then
-    jq -r --arg k "$key" --arg d "$default" '.[$k] // $d' "${OPTIONS_FILE}"
+    jq -r --arg k "$key" --arg d "$default" 'if .[$k] == null then $d else .[$k] end' "${OPTIONS_FILE}"
   else
     printf '%s' "$default"
   fi
@@ -58,8 +58,9 @@ fi
 
 # Start ttyd on port 8099 for Home Assistant Ingress ("Open Web UI")
 # -W enables writable terminal (required for ttyd >= 1.7.4)
+# -- stops ttyd option parsing so `bash -i` is not misparsed as `ttyd -i` (tsl0922/ttyd#1575 SIGSEGV)
 echo "[run.sh] Starting Web UI terminal (ttyd) on Ingress port 8099..."
-ttyd -W -p 8099 -t titleFixed="Antigravity CLI" bash -i &
+ttyd -W -p 8099 -t titleFixed="Antigravity CLI" -- bash -i &
 TTYD_PID=$!
 
 cleanup() {
