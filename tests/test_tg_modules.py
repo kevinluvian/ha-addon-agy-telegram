@@ -1055,5 +1055,112 @@ class TestOutboundMediaAPI(unittest.IsolatedAsyncioTestCase):
         api.close()
 
 
+class TestFuzzyWakeWordMatching(unittest.TestCase):
+    def test_damerau_levenshtein_operations_and_early_exit(self) -> None:
+        dl = tg_format.damerau_levenshtein
+        self.assertEqual(dl("helper", "helper"), 0)
+        self.assertEqual(dl("", "abc"), 3)
+        self.assertEqual(dl("abc", ""), 3)
+        # Single deletion / insertion / substitution / adjacent transposition
+        for variant in (
+            "helpr",
+            "hlper",
+            "heper",
+            "elper",
+            "helpe",
+            "hellper",
+            "helperr",
+            "helpet",
+            "halper",
+            "hepler",
+            "hleper",
+            "ehlper",
+            "helpre",
+        ):
+            self.assertEqual(dl(variant, "helper"), 1, f"expected dist=1 for {variant!r}")
+            self.assertEqual(dl(variant, "helper", max_dist=1), 1, f"early-exit dist=1 for {variant!r}")
+
+        # Distance 2 & 3
+        self.assertEqual(dl("help", "helper"), 2)
+        self.assertEqual(dl("hlpr", "helper"), 2)
+        self.assertEqual(dl("hello", "helper"), 3)
+        self.assertEqual(dl("helpful", "helper"), 3)
+        # max_dist early exit returns > max_dist
+        self.assertGreater(dl("help", "helper", max_dist=1), 1)
+        self.assertGreater(dl("hello", "helper", max_dist=2), 2)
+        self.assertEqual(dl("hlpr", "helper", max_dist=2), 2)
+
+    def test_parse_wake_words_normalization_and_dedup(self) -> None:
+        self.assertEqual(tg_format.parse_wake_words(""), [])
+        self.assertEqual(tg_format.parse_wake_words("  , ; \n "), [])
+        self.assertEqual(
+            tg_format.parse_wake_words(" Helper,  hey   butler ; helper\nSEBAS "),
+            ["helper", "hey butler", "sebas"],
+        )
+
+    def test_matches_wake_word_fuzzy_typos_and_false_positive_guards(self) -> None:
+        mw = tg_format.matches_wake_word
+        words = ["helper"]
+
+        # Positive matches at default max_typos=1
+        for msg in (
+            "helper turn on living room lights",
+            "Helper, check AC temperature",
+            "hey helpr!",
+            "hlper?",
+            "Hepler check sensors",
+            "hellper turn off fan",
+            "helpet status",
+            "helper's schedule",
+            "elper please check",
+        ):
+            self.assertEqual(mw(msg, words, max_typos=1), "helper", f"should match: {msg!r}")
+
+        # Negative cases (false-positive guards) at max_typos=1
+        for msg in (
+            "can you help me with groceries?",
+            "hello everyone",
+            "that was very helpful",
+            "hlpr check this",
+            "superhelper is a compound word",
+            "check https://example.com/helper/docs",
+            "email helper@example.com about it",
+            "@helper_bot can you check?",
+            "",
+        ):
+            self.assertIsNone(mw(msg, words, max_typos=1), f"must NOT match: {msg!r}")
+
+        # max_typos=0 requires exact match
+        self.assertEqual(mw("Helper!", words, max_typos=0), "helper")
+        self.assertIsNone(mw("helpr!", words, max_typos=0))
+        self.assertIsNone(mw("hlper!", words, max_typos=0))
+
+        # max_typos=2 permits 2 typos on 6+ char words (e.g. "hlpr") while still rejecting "hello"
+        self.assertEqual(mw("hlpr check lights", words, max_typos=2), "helper")
+        self.assertIsNone(mw("hello check lights", words, max_typos=2))
+
+    def test_short_words_multiword_phrases_and_cjk(self) -> None:
+        mw = tg_format.matches_wake_word
+        # <= 3 char wake word: exact match only even when max_typos=2
+        self.assertEqual(mw("hey bot check lights", ["bot"], max_typos=2), "bot")
+        for non_hit in ("do not do that", "got it", "bat cave", "bit slow"):
+            self.assertIsNone(mw(non_hit, ["bot"], max_typos=2), f"short word false hit: {non_hit!r}")
+
+        # 4-5 char wake word: capped at 1 typo even when max_typos=2
+        self.assertEqual(mw("sebs check status", ["sebas"], max_typos=2), "sebas")
+        self.assertIsNone(mw("seb check status", ["sebas"], max_typos=2))
+
+        # Multi-word wake phrase
+        self.assertEqual(mw("Hey, helpr! Lights off", ["hey helper"], max_typos=1), "hey helper")
+        self.assertEqual(mw("hey hlper check AC", ["hey helper"], max_typos=1), "hey helper")
+        self.assertIsNone(mw("hey help me out", ["hey helper"], max_typos=1))
+        self.assertIsNone(mw("hi helper check AC", ["hey helper"], max_typos=1))
+
+        # CJK wake word without whitespace
+        self.assertEqual(mw("管家把客厅灯打开", ["管家"], max_typos=1), "管家")
+        self.assertIsNone(mw("客厅灯打开", ["管家"], max_typos=1))
+
+
 if __name__ == "__main__":
     unittest.main()
+

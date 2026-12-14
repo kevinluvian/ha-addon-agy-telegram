@@ -44,8 +44,10 @@ try:
         extract_outbound_media,
         flatten_rich_message,
         markdown_to_telegram_html,
+        matches_wake_word,
         needs_rich_message,
         normalize_reaction_emoji,
+        parse_wake_words,
         safe_tail_preview,
         sanitize_file_links,
         sanitize_rich_markdown,
@@ -64,8 +66,10 @@ except ImportError:
         extract_outbound_media,
         flatten_rich_message,
         markdown_to_telegram_html,
+        matches_wake_word,
         needs_rich_message,
         normalize_reaction_emoji,
+        parse_wake_words,
         safe_tail_preview,
         sanitize_file_links,
         sanitize_rich_markdown,
@@ -1391,7 +1395,17 @@ class BridgeBot:
         self.streaming_mode = os.environ.get("STREAMING_MODE", "auto").strip().lower() or "auto"
         self.rich_messages = os.environ.get("RICH_MESSAGES", "auto").strip().lower() or "auto"
         self.show_tools = parse_bool(os.environ.get("SHOW_TOOL_ACTIVITY", "true"), default=True)
-        self.group_mode = os.environ.get("GROUP_MODE", "mention").strip().lower() or "mention"
+        raw_group_mode = os.environ.get("GROUP_MODE", "mention").strip().lower() or "mention"
+        if raw_group_mode in ("wakeword", "wake-word", "wake"):
+            raw_group_mode = "wake_word"
+        if raw_group_mode not in ("mention", "wake_word", "all", "off"):
+            log.warning("Unknown GROUP_MODE=%r; falling back to 'mention'", raw_group_mode)
+            raw_group_mode = "mention"
+        self.group_mode = raw_group_mode
+        self.group_wake_words: list[str] = parse_wake_words(os.environ.get("GROUP_WAKE_WORDS", ""))
+        self.group_wake_word_max_typos: int = max(
+            0, min(2, parse_int(os.environ.get("GROUP_WAKE_WORD_MAX_TYPOS", "1"), 1))
+        )
         try:
             self.allowed_group_ids: set[int] = set(
                 parse_id_list(os.environ.get("ALLOWED_GROUP_IDS", ""), env_name="ALLOWED_GROUP_IDS")
@@ -1464,6 +1478,7 @@ class BridgeBot:
         self.bot_id: int = 0
         self.bot_username: str = ""
         self.bot_usernames: set[str] = set()
+        self.can_read_all_group_messages: bool | None = None
         self._bot_settings_applied: bool = False
         self._get_me_retry_delay: float = 1.0
         self.ai_action_icons: dict[str, tuple[str, str]] = {}
@@ -1709,6 +1724,13 @@ class BridgeBot:
     # Startup bootstrap & resilient getMe identity (Bot API 10.5)
     # ------------------------------------------------------------------
 
+    @property
+    def _needs_all_group_messages(self) -> bool:
+        """True when Telegram must deliver non-mention group messages to this bot."""
+        return self.group_mode == "all" or (
+            self.group_mode == "wake_word" and bool(self.group_wake_words)
+        )
+
     async def _ensure_bot_identity(self, *, max_attempts: int = 3) -> bool:
         """Fetch BotFullInfo via getMe with exponential backoff; returns True once known."""
         if self.bot_id and self.bot_usernames:
@@ -1724,13 +1746,18 @@ class BridgeBot:
                     if isinstance(u, str) and u.strip():
                         names.add(u.strip().lstrip("@").lower())
                 self.bot_usernames = names
+                raw_read_all = me.get("can_read_all_group_messages")
+                self.can_read_all_group_messages = (
+                    bool(raw_read_all) if raw_read_all is not None else None
+                )
                 log.info(
-                    "Connected as @%s (id=%s, usernames=%s, topics=%s, sidebar=%s)",
+                    "Connected as @%s (id=%s, usernames=%s, topics=%s, sidebar=%s, read_all_groups=%s)",
                     self.bot_username,
                     self.bot_id,
                     sorted(self.bot_usernames),
                     me.get("has_topics_enabled"),
                     me.get("has_topic_sidebar"),
+                    self.can_read_all_group_messages,
                 )
                 return bool(self.bot_id)
             except Exception as exc:
@@ -1748,6 +1775,19 @@ class BridgeBot:
     async def _apply_bot_settings_and_commands(self) -> None:
         if self._bot_settings_applied:
             return
+        if self.group_mode == "wake_word" and not self.group_wake_words:
+            log.warning(
+                "group_mode='wake_word' has no group_wake_words configured; "
+                "only @mentions, replies, and commands will trigger the bot in groups."
+            )
+        elif self.group_mode == "mention" and self.group_wake_words:
+            log.info(
+                "group_wake_words=%s is configured while group_mode='mention'; "
+                "set group_mode='wake_word' to activate wake-word triggering.",
+                self.group_wake_words,
+            )
+
+        settings_ok = False
         if self.auto_configure_bot_settings:
             try:
                 await self.tg.set_my_settings(
@@ -1755,15 +1795,35 @@ class BridgeBot:
                     allows_users_to_create_topics=self.enable_private_topics,
                     has_topic_sidebar=self.enable_private_topics,
                     can_join_groups=(self.group_mode != "off"),
-                    can_read_all_group_messages=(self.group_mode == "all"),
+                    can_read_all_group_messages=self._needs_all_group_messages,
                     supports_guest_queries=self.enable_guest_mode,
                     supports_inline_queries=self.enable_inline_mode,
                     can_connect_to_business=self.enable_business_mode,
                     can_communicate_with_bots=self.allow_bot_to_bot,
                     callback_query_mode="default",
                 )
+                settings_ok = True
             except Exception as exc:
                 log.warning("setMySettings skipped/unsupported: %s", exc)
+
+        if self._needs_all_group_messages:
+            if settings_ok and self.can_read_all_group_messages is False:
+                try:
+                    me = await self.tg.get_me()
+                    raw_read_all = me.get("can_read_all_group_messages")
+                    if raw_read_all is not None:
+                        self.can_read_all_group_messages = bool(raw_read_all)
+                except Exception as exc:
+                    log.debug("Post-setMySettings getMe check failed: %s", exc)
+            if self.can_read_all_group_messages is False:
+                log.warning(
+                    "group_mode='%s' requires receiving non-mention group messages, "
+                    "but Telegram reports can_read_all_group_messages=False. "
+                    "Disable Group Privacy in @BotFather (/setprivacy -> Disable) "
+                    "or promote @%s to group admin.",
+                    self.group_mode,
+                    self.bot_username or "bot",
+                )
 
         await self._register_commands()
 
@@ -2008,6 +2068,34 @@ class BridgeBot:
             return True
         return False
 
+    def _matches_group_wake_word(self, msg: dict[str, Any]) -> str | None:
+        """Check if a group message's own text/rich_message/caption matches configured wake words."""
+        if not self.group_wake_words:
+            return None
+        # Do not let forwarded third-party content accidentally wake the bot
+        if isinstance(msg.get("forward_origin"), dict):
+            return None
+        candidates: list[str] = []
+        txt = (msg.get("text") or "").strip()
+        if txt:
+            candidates.append(txt)
+        elif msg.get("rich_message"):
+            rich_txt = flatten_rich_message(msg.get("rich_message")).strip()
+            if rich_txt:
+                candidates.append(rich_txt)
+        cap = (msg.get("caption") or "").strip()
+        if cap:
+            candidates.append(cap)
+        for text_candidate in candidates:
+            hit = matches_wake_word(
+                text_candidate,
+                self.group_wake_words,
+                max_typos=self.group_wake_word_max_typos,
+            )
+            if hit is not None:
+                return hit
+        return None
+
     def _should_handle_group_message(self, msg: dict[str, Any]) -> bool:
         chat_id = (msg.get("chat") or {}).get("id")
         if self.group_mode == "off":
@@ -2017,7 +2105,16 @@ class BridgeBot:
         if self.group_mode == "all":
             return True
 
-        # group_mode == "mention": require bot identity to avoid misrouting before getMe
+        # Reject slash commands explicitly addressed to another bot before wake-word checks
+        cmd, _args, other_bot = self._parse_command(msg.get("text") or "")
+        if other_bot:
+            return False
+
+        # Wake-word matching (does not depend on getMe bot identity)
+        if self.group_mode == "wake_word" and self._matches_group_wake_word(msg) is not None:
+            return True
+
+        # Mention / reply-to-bot / command triggers require bot identity to avoid misrouting before getMe
         if not self.bot_id and not self.bot_usernames:
             return False
         if self._is_bot_mentioned(msg):
@@ -2027,8 +2124,7 @@ class BridgeBot:
             reply_from = reply.get("from") or {}
             if self.bot_id and reply_from.get("id") == self.bot_id:
                 return True
-        cmd, _args, other_bot = self._parse_command(msg.get("text") or "")
-        if cmd is not None and not other_bot:
+        if cmd is not None:
             return True
         return False
 
@@ -2560,6 +2656,13 @@ class BridgeBot:
             core_bytes = self.memory.core_path.stat().st_size if self.memory.core_path.exists() else 0
         except OSError:
             core_bytes = 0
+        group_info = f"`{self.group_mode}`"
+        if self.group_mode == "wake_word" and self.group_wake_words:
+            words_preview = ", ".join(self.group_wake_words)
+            group_info = (
+                f"`{self.group_mode}` (words: `{words_preview}`, "
+                f"max typos: `{self.group_wake_word_max_typos}`)"
+            )
         return (
             f"**Antigravity Session Status**\n"
             f"- Alive: `{sess.alive}` (live pool: `{alive_count}/{self.max_live_sessions}`, queued: `{queued_count}`)\n"
@@ -2567,6 +2670,7 @@ class BridgeBot:
             f"- Thread: `{sess.thread_id}` | Turns: `{sess.turns}`\n"
             f"- Model: `{norm_m or '(CLI default)'}` | Effort: `{norm_e or '(model default)'}`\n"
             f"- Mode: `{self.agy_mode}` | Streaming: `{self.streaming_mode}` | Rich: `{self.rich_messages}`\n"
+            f"- Group: {group_info}\n"
             f"- Latency: last `{_format_duration_ms(last_ms)}` | avg `{_format_duration_ms(avg_ms)}`\n"
             f"- Memory: `{core_bytes} / 3000 B` | Sync: `{self.memory.last_sync_status}`"
         )
@@ -4822,13 +4926,15 @@ class BridgeBot:
 
     async def run(self) -> None:
         log.info(
-            "Starting Antigravity Telegram Bridge v2.0.2 (allowed_users=%s, workdir=%s, mode=%s, streaming=%s, rich=%s, group_mode=%s)",
+            "Starting Antigravity Telegram Bridge v2.0.3 (allowed_users=%s, workdir=%s, mode=%s, streaming=%s, rich=%s, group_mode=%s, wake_words=%s, wake_max_typos=%d)",
             sorted(self.allowed_users),
             self.workdir,
             self.agy_mode,
             self.streaming_mode,
             self.rich_messages,
             self.group_mode,
+            self.group_wake_words,
+            self.group_wake_word_max_typos,
         )
         await self.bootstrap()
 

@@ -110,7 +110,7 @@ class TestConfigYamlAndParity(unittest.TestCase):
         self.run_text = RUN_SH.read_text(encoding="utf-8")
 
     def test_config_yaml_metadata_and_shutdown_timeout(self) -> None:
-        self.assertEqual(self.cfg["version"], "2.0.2")
+        self.assertEqual(self.cfg["version"], "2.0.3")
         self.assertEqual(self.cfg["slug"], "agy_telegram_bridge")
         self.assertEqual(self.cfg["arch"], ["aarch64", "amd64"])
         self.assertTrue(self.cfg["homeassistant_api"])
@@ -123,7 +123,7 @@ class TestConfigYamlAndParity(unittest.TestCase):
         options = self.cfg["options"]
         schema = self.cfg["schema"]
         self.assertEqual(set(options.keys()), set(schema.keys()))
-        self.assertGreaterEqual(len(options), 33)
+        self.assertGreaterEqual(len(options), 35)
 
         for key, spec in schema.items():
             default = options[key]
@@ -186,6 +186,9 @@ class TestConfigYamlAndParity(unittest.TestCase):
         self.assertTrue(v1_0_4_keys.issubset(options.keys()))
         self.assertTrue(v2_0_0_keys.issubset(options.keys()))
         self.assertIn("turn_timeout_sec", options)
+        self.assertIn("group_wake_words", options)
+        self.assertIn("group_wake_word_max_typos", options)
+        self.assertIn("wake_word", schema["group_mode"])
         # Ensure existing v1.0.4 agy_mode choices remain valid
         for mode in ("auto", "turbo", "accept-edits", "plan", "default"):
             self.assertIn(mode, schema["agy_mode"])
@@ -675,9 +678,11 @@ class TestPersonasAndPublicPrivacy(unittest.TestCase):
         self.assertIn("--no-verify", ha_skill)
         self.assertIn("memory/topics/home.md", ha_skill)
 
-        # README & personas match v2.0.2
-        self.assertIn("v2.0.2", readme)
+        # README & personas match v2.0.3
+        self.assertIn("v2.0.3", readme)
         self.assertIn("turn_timeout_sec", readme)
+        self.assertIn("group_wake_words", readme)
+        self.assertIn("group_wake_word_max_typos", readme)
         self.assertIn("[[send_photo:", butler)
         self.assertIn("[[send_photo:", neutral)
 

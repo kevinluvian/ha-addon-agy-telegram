@@ -1,5 +1,5 @@
 name: "Antigravity Telegram Bridge"
-version: "2.0.2"
+version: "2.0.3"
 slug: "agy_telegram_bridge"
 description: "Google Antigravity CLI (agy) Telegram AI Agent bridge with streaming, persistent memory, and local Home Assistant control"
 arch:
@@ -28,6 +28,8 @@ options:
   rich_messages: "auto"
   show_tool_activity: true
   group_mode: "mention"
+  group_wake_words: ""
+  group_wake_word_max_typos: 1
   allowed_group_ids: ""
   group_processing_reaction: "👀"
   group_done_reaction: ""
@@ -61,7 +63,9 @@ schema:
   streaming_mode: list(auto|draft|edit|off)
   rich_messages: list(auto|on|off)
   show_tool_activity: bool
-  group_mode: list(mention|all|off)
+  group_mode: list(mention|wake_word|all|off)
+  group_wake_words: str?
+  group_wake_word_max_typos: int(0,2)
   allowed_group_ids: str?
   group_processing_reaction: str?
   group_done_reaction: str?

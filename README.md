@@ -1,15 +1,15 @@
-# Antigravity Telegram Bridge — Home Assistant OS Add-on (v2.0.2)
+# Antigravity Telegram Bridge — Home Assistant OS Add-on (v2.0.3)
 
 Run **Google Antigravity CLI (`agy`)** directly on **64-bit Home Assistant OS** (Raspberry Pi 3/4/5 `aarch64` or `amd64`) and chat with it from **Telegram** — with full **Telegram Bot API 10.5 AI Agents** support, low-latency streaming & session pre-warming, a refined **steward/butler persona**, **persistent cross-conversation memory** (with bi-directional private GitHub sync), and single-call local **Home Assistant** control via the Supervisor API.
 
-## Key Features (v2.0.2)
+## Key Features (v2.0.3)
 
 - **Telegram Bot API 10.5 AI Agents:**
   - **Live Streaming Drafts & Native Stop:** Decoupled non-blocking flusher streams partial replies in real time via `sendRichMessageDraft` / `sendMessageDraft` with `<tg-thinking>` tool progress, 4s elapsed-time heartbeat + live `typing…` indicator (reappearing quickly if you exit & reopen Telegram; or switch `streaming_mode: edit` for a 100% server-persisted bubble), and a native **Stop** button (`stopped_message_generation`, preserving conversation context).
   - **Outbound Photos & Files:** Send generated images, HA camera snapshots, PDFs, audio, voice notes, or videos directly into Telegram via `[[send_photo:path | caption]]`, `[[send_document:path | caption]]`, `[[send_audio:...]]`, `[[send_voice:...]]`, `[[send_video:...]]`, or local Markdown images — with strict workspace allowlisting, secret scanning, and automatic `sendDocument` fallback (never exposing `TELEGRAM_BOT_TOKEN` to `agy`).
   - **Rich Messages & Safe HTML:** Automatically uses `sendRichMessage` (tables, headings, task lists, math, up to 32,768 chars) when helpful, with UTF-16-aware splitting, safe Markdown-to-Telegram HTML conversion, `file://` URI sanitization, and automatic plain-text fallback.
   - **Private-Chat Topics & Forum Supergroups:** Per-`(chat_id, message_thread_id)` isolated sessions (only treating `message_thread_id` as a topic when `is_topic_message` is true or in private chats), optional topic sidebar, and `/topic` management.
-  - **Group Chat Support & Processing Reactions:** Configurable `group_mode` (`mention` | `all` | `off`), optional `allowed_group_ids`, configurable processing emoji reaction via `setMessageReaction` (e.g. `👀` or `🫡`, automatically cleared or updated on completion), and **ephemeral group commands** (`is_ephemeral: true`) so `/status`, `/model`, `/effort`, and `/memory` never leak private details into groups.
+  - **Group Chat Support, Fuzzy Wake Words & Processing Reactions:** Configurable `group_mode` (`mention` | `wake_word` | `all` | `off`), typo-tolerant `group_wake_words` + `group_wake_word_max_typos` (Damerau-Levenshtein matching so e.g. `"helper"` matches `"helpr"`/`"hlper"`/`"hepler"` without false-triggering on `"help"`, and automatically requesting `can_read_all_group_messages` via `setMySettings`), optional `allowed_group_ids`, configurable processing emoji reaction via `setMessageReaction` (e.g. `👀` or `🫡`, automatically cleared or updated on completion), and **ephemeral group commands** (`is_ephemeral: true`) so `/status`, `/model`, `/effort`, and `/memory` never leak private details into groups.
   - **Rich Media Inputs & Rapid-Fire Resilience:** Handles photos, documents, voice/audio, video, stickers, locations, contacts, polls, checklists, quotes, replies, inbound rich messages, and album batches (`media_group_id`) staged safely in `.telegram_inbox/`, with untrusted-content delimiters, per-session ordering, and one-tap **Retry** on transient errors.
   - **Interactive Controls & Hardened Opt-In Agent Modes:** Inline buttons for `/model`, `/effort`, and safe `/forget` confirmations, plus opt-in **Guest Mode**, **Inline Mode**, isolated **Telegram Business Secretary Mode** (separate `biz:` namespace, stripped `$SUPERVISOR_TOKEN`, no private memory exposure), and **Bot-to-Bot** communication (loop guards + privileged command restriction).
 - **Low-Latency & Reliability Architecture:**
@@ -77,7 +77,9 @@ Run **Google Antigravity CLI (`agy`)** directly on **64-bit Home Assistant OS** 
 | `streaming_mode` | `"auto"` | `auto` (rich draft → draft → edit), `draft`, `edit`, or `off` |
 | `rich_messages` | `"auto"` | `auto` (tables/headings/math/long replies), `on`, or `off` |
 | `show_tool_activity` | `true` | Show live tool progress inside `<tg-thinking>` / status drafts |
-| `group_mode` | `"mention"` | Group chat trigger policy: `mention` (`@bot`/reply/command), `all`, or `off` |
+| `group_mode` | `"mention"` | Group chat trigger policy: `mention` (`@bot`/reply/command), `wake_word` (wake words + `@bot`/reply/command), `all`, or `off` |
+| `group_wake_words` | `""` | Comma-separated wake words/phrases for `group_mode: wake_word` (e.g. `helper` or `helper, butler`). Automatically requests `can_read_all_group_messages=true` via `setMySettings` (if unsupported, disable Group Privacy in `@BotFather` `/setprivacy` or make the bot a group admin) |
+| `group_wake_word_max_typos` | `1` | Max Damerau-Levenshtein typo tolerance (`0` = exact only, `1` = default single typo like `helpr`/`hlper`/`hepler` while ignoring `help`, `2` = up to 2 typos for 6+ char words; ≤3 char words always match exact) |
 | `allowed_group_ids` | `""` | Optional comma-separated negative group chat IDs (empty = any group triggered by an allowed user) |
 | `group_processing_reaction` | `"👀"` | Telegram reaction emoji set while processing a group message (e.g. `👀`, `🫡`, `🤔`, `⚡`, `""` to disable) |
 | `group_done_reaction` | `""` | Optional reaction emoji on completion (`""` clears the processing reaction) |

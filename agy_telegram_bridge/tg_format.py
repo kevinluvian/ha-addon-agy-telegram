@@ -1159,3 +1159,182 @@ def strip_outbound_media_tags(markdown: str) -> str:
     cleaned = _OUTBOUND_PARTIAL_TAIL_RE.sub("", cleaned)
     return cleaned.strip()
 
+
+# ---------------------------------------------------------------------------
+# Fuzzy group wake-word matching (Damerau-Levenshtein / OSA)
+# ---------------------------------------------------------------------------
+
+_WAKE_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+_WAKE_EMAIL_RE = re.compile(r"\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b")
+_WAKE_MENTION_RE = re.compile(r"(?<![\w.])@[A-Za-z0-9_]+")
+_WAKE_TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
+_CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]")
+
+
+def damerau_levenshtein(a: str, b: str, *, max_dist: int | None = None) -> int:
+    """
+    Compute Optimal String Alignment (restricted Damerau-Levenshtein) distance
+    between two strings: insertions, deletions, substitutions, and adjacent
+    character transpositions each cost 1.
+
+    If `max_dist` is provided and the true distance exceeds `max_dist`, returns
+    `max_dist + 1` early.
+    """
+    if a == b:
+        return 0
+    la, lb = len(a), len(b)
+    if max_dist is not None and abs(la - lb) > max_dist:
+        return max_dist + 1
+    if la == 0:
+        return lb if max_dist is None or lb <= max_dist else max_dist + 1
+    if lb == 0:
+        return la if max_dist is None or la <= max_dist else max_dist + 1
+
+    prev2: list[int] | None = None
+    prev = list(range(lb + 1))
+    for i in range(1, la + 1):
+        curr = [i] + [0] * lb
+        ai = a[i - 1]
+        row_min = i
+        for j in range(1, lb + 1):
+            cost = 0 if ai == b[j - 1] else 1
+            best = min(
+                prev[j] + 1,          # deletion
+                curr[j - 1] + 1,      # insertion
+                prev[j - 1] + cost,   # substitution
+            )
+            if (
+                prev2 is not None
+                and i > 1
+                and j > 1
+                and ai == b[j - 2]
+                and a[i - 2] == b[j - 1]
+            ):
+                trans = prev2[j - 2] + 1
+                if trans < best:
+                    best = trans
+            curr[j] = best
+            if best < row_min:
+                row_min = best
+        if max_dist is not None and row_min > max_dist:
+            return max_dist + 1
+        prev2 = prev
+        prev = curr
+    dist = prev[lb]
+    if max_dist is not None and dist > max_dist:
+        return max_dist + 1
+    return dist
+
+
+def parse_wake_words(raw: str | None) -> list[str]:
+    """
+    Parse a comma-, semicolon-, or newline-separated list of group wake words/phrases.
+    Normalizes internal whitespace and case, preserves order, and deduplicates.
+    """
+    if not raw:
+        return []
+    seen: set[str] = set()
+    result: list[str] = []
+    for part in re.split(r"[,\n;]+", str(raw)):
+        cleaned = " ".join(part.strip().split()).lower()
+        if not cleaned or cleaned in seen:
+            continue
+        seen.add(cleaned)
+        result.append(cleaned)
+    return result
+
+
+def _wake_word_typo_limit(word: str, max_typos: int) -> int:
+    """Length-safe edit-distance cap to prevent short-word false positives."""
+    if max_typos <= 0:
+        return 0
+    n = len(word)
+    if n <= 3:
+        return 0
+    if n <= 5:
+        return min(max_typos, 1)
+    return max_typos
+
+
+def _tokenize_for_wake_words(text: str) -> tuple[str, list[str]]:
+    """Strip URLs, email addresses, and @mentions; return (cleaned_lower, word_tokens)."""
+    cleaned = _WAKE_URL_RE.sub(" ", text)
+    cleaned = _WAKE_EMAIL_RE.sub(" ", cleaned)
+    cleaned = _WAKE_MENTION_RE.sub(" ", cleaned)
+    low = cleaned.lower()
+    return (low, _WAKE_TOKEN_RE.findall(low))
+
+
+def matches_wake_word(
+    text: str,
+    wake_words: list[str],
+    *,
+    max_typos: int = 1,
+) -> str | None:
+    """
+    Return the first matching wake word/phrase from `wake_words` found in `text`
+    using length-safe fuzzy Damerau-Levenshtein matching, or None.
+
+    - Ignores URLs, email addresses, and `@username` mentions.
+    - Exact match only for words of length <= 3 (e.g. "bot" never matches "not").
+    - At most 1 typo for 4–5 char words, and up to `max_typos` (clamped 0..2)
+      for 6+ char words (e.g. "helper" matches "helpr", "hlper", "hepler",
+      "hellper", "helpet" at max_typos=1, while rejecting "help" and "hello").
+    - Supports multi-word wake phrases (sliding window) and CJK wake words.
+    """
+    if not text or not wake_words:
+        return None
+    clamped_typos = max(0, min(2, int(max_typos)))
+    cleaned_low, tokens = _tokenize_for_wake_words(text)
+    if not tokens and not cleaned_low.strip():
+        return None
+
+    for wake in wake_words:
+        norm = " ".join(str(wake).strip().split()).lower()
+        if not norm:
+            continue
+        if _CJK_RE.search(norm):
+            if norm in cleaned_low:
+                return wake
+            continue
+        w_tokens = _WAKE_TOKEN_RE.findall(norm)
+        if not w_tokens or len(tokens) < len(w_tokens):
+            continue
+        if len(w_tokens) == 1:
+            target = w_tokens[0]
+            lim = _wake_word_typo_limit(target, clamped_typos)
+            tlen = len(target)
+            for tok in tokens:
+                if abs(len(tok) - tlen) > lim:
+                    continue
+                if lim == 0:
+                    if tok == target:
+                        return wake
+                elif damerau_levenshtein(tok, target, max_dist=lim) <= lim:
+                    return wake
+        else:
+            k = len(w_tokens)
+            lims = [_wake_word_typo_limit(w, clamped_typos) for w in w_tokens]
+            for start in range(len(tokens) - k + 1):
+                total_dist = 0
+                ok = True
+                for offset in range(k):
+                    tok = tokens[start + offset]
+                    w = w_tokens[offset]
+                    lim = lims[offset]
+                    if abs(len(tok) - len(w)) > lim:
+                        ok = False
+                        break
+                    d = 0 if tok == w else damerau_levenshtein(tok, w, max_dist=lim)
+                    if d > lim:
+                        ok = False
+                        break
+                    total_dist += d
+                    if total_dist > clamped_typos:
+                        ok = False
+                        break
+                if ok:
+                    return wake
+    return None
+
+
