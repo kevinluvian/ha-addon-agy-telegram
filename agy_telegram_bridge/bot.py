@@ -35,12 +35,13 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 try:
-    from .memory_sync import MemoryManager, SessionStateStore
+    from .memory_sync import MemoryManager, SessionStateStore, scan_for_secrets
     from .tg_api import TelegramAPI, TelegramAPIError
     from .tg_format import (
         RECOMMENDED_PROCESSING_EMOJIS,
         TELEGRAM_RICH_MAX_LEN,
         TELEGRAM_TEXT_MAX_LEN,
+        extract_outbound_media,
         flatten_rich_message,
         markdown_to_telegram_html,
         needs_rich_message,
@@ -49,16 +50,18 @@ try:
         sanitize_file_links,
         sanitize_rich_markdown,
         split_markdown_chunks,
+        strip_outbound_media_tags,
         truncate_utf16,
         utf16_len,
     )
 except ImportError:
-    from memory_sync import MemoryManager, SessionStateStore  # type: ignore[no-redef]
+    from memory_sync import MemoryManager, SessionStateStore, scan_for_secrets  # type: ignore[no-redef]
     from tg_api import TelegramAPI, TelegramAPIError  # type: ignore[no-redef]
     from tg_format import (  # type: ignore[no-redef]
         RECOMMENDED_PROCESSING_EMOJIS,
         TELEGRAM_RICH_MAX_LEN,
         TELEGRAM_TEXT_MAX_LEN,
+        extract_outbound_media,
         flatten_rich_message,
         markdown_to_telegram_html,
         needs_rich_message,
@@ -67,6 +70,7 @@ except ImportError:
         sanitize_file_links,
         sanitize_rich_markdown,
         split_markdown_chunks,
+        strip_outbound_media_tags,
         truncate_utf16,
         utf16_len,
     )
@@ -800,6 +804,15 @@ class AgySession:
                 )
 
 
+def _format_elapsed_sec(seconds: float) -> str:
+    s = int(max(0.0, seconds))
+    if s < 4:
+        return ""
+    if s < 60:
+        return f"{s}s"
+    return f"{s // 60}m {s % 60:02d}s"
+
+
 class StreamResponder:
     """
     Per-turn non-blocking streaming progress & partial-reply controller.
@@ -823,7 +836,7 @@ class StreamResponder:
         show_tool_activity: bool,
         draft_id: int | None,
         ai_action_icons: dict[str, tuple[str, str]] | None = None,
-        heartbeat_sec: float = 18.0,
+        heartbeat_sec: float = 4.0,
         empty_fallback_text: str = "Done.",
     ) -> None:
         self.tg = tg
@@ -848,6 +861,7 @@ class StreamResponder:
         self._flusher_task: asyncio.Task[None] | None = None
         self._buffer: list[str] = []
         self._tool_steps: list[tuple[int, str, str, bool]] = []  # (idx, category, label, done)
+        self._started_ts: float = time.monotonic()
         self._last_flush_ts: float = 0.0
         self._last_flushed_len: int = 0
         self._next_allowed_ts: float = 0.0
@@ -857,6 +871,7 @@ class StreamResponder:
 
         # Decide initial transport
         is_private = (chat_type == "private") and not business_connection_id
+        self._private_persistent_edit = is_private and (streaming_mode == "edit")
         if streaming_mode == "off":
             self.transport = "off"
         elif is_private and streaming_mode in ("auto", "draft") and draft_id:
@@ -896,15 +911,15 @@ class StreamResponder:
             return self._locked or self._stop_event.is_set()
 
     async def start_thinking(self) -> None:
-        """Send initial native Thinking indicator and start background coalescing flusher."""
-        if self.transport not in ("rich_draft", "plain_draft"):
+        """Send initial Thinking indicator and start background coalescing flusher."""
+        if self.transport not in ("rich_draft", "plain_draft") and not self._private_persistent_edit:
             return
         await self._flush(force=True)
         if not self._locked and self.transport != "off":
             self._ensure_flusher()
 
     async def _flusher_loop(self) -> None:
-        """Background coalescing writer + 18s draft TTL heartbeat loop."""
+        """Background coalescing writer + short draft heartbeat loop (re-renders after app reopen)."""
         try:
             while not self._locked and not self._stop_event.is_set() and self.transport != "off":
                 timed_out = False
@@ -972,7 +987,7 @@ class StreamResponder:
         self._tool_steps.append((step_index, cat, label, False))
         if len(self._tool_steps) > 6:
             self._tool_steps = self._tool_steps[-6:]
-        if self.transport in ("rich_draft", "plain_draft"):
+        if self.transport in ("rich_draft", "plain_draft") or self._private_persistent_edit:
             self._ensure_flusher()
             self._force_flush = True
             self._dirty_event.set()
@@ -984,7 +999,7 @@ class StreamResponder:
             if s_idx == step_index:
                 self._tool_steps[idx] = (s_idx, cat, label, True)
                 break
-        if self.transport == "rich_draft":
+        if self.transport == "rich_draft" or self._private_persistent_edit:
             self._ensure_flusher()
             self._dirty_event.set()
 
@@ -1004,9 +1019,14 @@ class StreamResponder:
         if not self._locked and self.transport != "off":
             await self._flush(force=True)
 
+    def _elapsed_suffix(self) -> str:
+        elapsed = _format_elapsed_sec(time.monotonic() - self._started_ts)
+        return f" ({elapsed})" if elapsed else ""
+
     def _render_thinking_html(self) -> str:
+        suffix = self._elapsed_suffix()
         if not self._tool_steps or not self.show_tool_activity:
-            return "<tg-thinking>Thinking…</tg-thinking>"
+            return f"<tg-thinking>Thinking…{suffix}</tg-thinking>"
         lines: list[str] = []
         for _idx, cat, label, done in self._tool_steps:
             esc_lbl = html_lib.escape(label)
@@ -1021,11 +1041,13 @@ class StreamResponder:
                     )
                 else:
                     lines.append(esc_lbl)
+        if suffix and lines:
+            lines[-1] = f"{lines[-1]}{suffix}"
         return f"<tg-thinking>{'<br>'.join(lines)}</tg-thinking>"
 
     def _render_rich_draft_html(self) -> str:
         thinking = self._render_thinking_html()
-        partial = self.current_text.strip()
+        partial = strip_outbound_media_tags(self.current_text)
         if not partial:
             return thinking
         # Fence-safe & UTF-16-safe tail preview well below 32768 limit
@@ -1050,15 +1072,25 @@ class StreamResponder:
         return "\n".join(parts)
 
     def _render_plain_draft_text(self) -> str:
-        partial = sanitize_file_links(self.current_text).strip()
+        partial = sanitize_file_links(strip_outbound_media_tags(self.current_text)).strip()
         if not partial:
+            suffix = self._elapsed_suffix()
             if self._tool_steps and self.show_tool_activity:
                 active = [lbl for _, _, lbl, done in self._tool_steps if not done]
-                return active[-1] if active else ""
-            return ""
+                base = active[-1] if active else self._tool_steps[-1][2]
+                return f"{base}{suffix}"
+            return f"Thinking…{suffix}" if suffix else ""
         if utf16_len(partial) > 4000:
             return "…\n" + truncate_utf16(partial, 3990, from_end=True)
         return partial
+
+    def _render_edit_thinking_text(self) -> str:
+        suffix = self._elapsed_suffix()
+        if self._tool_steps and self.show_tool_activity:
+            active = [lbl for _, _, lbl, done in self._tool_steps if not done]
+            base = active[-1] if active else self._tool_steps[-1][2]
+            return f"⏳ {base}{suffix}"
+        return f"⏳ Thinking…{suffix}"
 
     async def _flush(self, *, force: bool) -> None:
         async with self._lock:
@@ -1137,10 +1169,13 @@ class StreamResponder:
                     return
 
             if self.transport == "edit":
-                partial = sanitize_file_links(self.current_text).strip()
+                partial = sanitize_file_links(strip_outbound_media_tags(self.current_text)).strip()
                 if not partial:
-                    return
-                if utf16_len(partial) > 3900:
+                    if self._private_persistent_edit:
+                        preview = self._render_edit_thinking_text()
+                    else:
+                        return
+                elif utf16_len(partial) > 3900:
                     preview = truncate_utf16(partial, 3890) + "…"
                 else:
                     preview = partial
@@ -3374,6 +3409,237 @@ class BridgeBot:
         self._business_connections[biz_id] = cached
         return cached
 
+    def _resolve_outbound_media_path(
+        self,
+        raw_path: str,
+        *,
+        business_connection_id: str | None = None,
+    ) -> tuple[Path | None, str | None]:
+        """
+        Resolve and security-check a local file path requested for outbound Telegram
+        delivery. Returns `(resolved_path, error_reason)`.
+        """
+        raw = (raw_path or "").strip()
+        if not raw:
+            return (None, "empty path")
+        base_dir = Path(self.business_workdir if business_connection_id else self.workdir).resolve()
+        candidate = Path(raw).expanduser()
+        if not candidate.is_absolute():
+            candidate = base_dir / candidate
+        try:
+            resolved = candidate.resolve(strict=True)
+        except OSError:
+            return (None, "file not found")
+        if not resolved.is_file():
+            return (None, "not a regular file")
+
+        # Allowed roots: strict sandbox for business chats; workspace or agy brain artifacts for owner
+        allowed_roots: list[Path] = [base_dir]
+        if not business_connection_id:
+            home_dir = Path.home().resolve()
+            for brain_rel in (".gemini/antigravity/brain", ".gemini/jetski/brain"):
+                brain_root = (home_dir / brain_rel).resolve()
+                allowed_roots.append(brain_root)
+
+        in_allowed_root = False
+        for root in allowed_roots:
+            try:
+                resolved.relative_to(root)
+                in_allowed_root = True
+                break
+            except ValueError:
+                continue
+        if not in_allowed_root:
+            return (None, "path outside allowed workspace")
+
+        # Deny sensitive directories/files even inside allowed roots
+        blocked_parts = {".git", ".telegram_inbox", "antigravity-cli"}
+        if any(part in blocked_parts for part in resolved.parts):
+            return (None, "blocked directory")
+        name_low = resolved.name.lower()
+        blocked_names = {
+            "options.json",
+            "state.json",
+            "settings.json",
+            "mcp_config.json",
+            "id_rsa",
+            "id_ed25519",
+            ".env",
+        }
+        if (
+            name_low in blocked_names
+            or name_low.startswith(".env.")
+            or name_low.endswith((".pem", ".key", ".p12", ".pfx"))
+        ):
+            return (None, "blocked sensitive file")
+
+        try:
+            size = resolved.stat().st_size
+        except OSError:
+            return (None, "unreadable file")
+        if size <= 0:
+            return (None, "file is empty")
+        if size > 50 * 1024 * 1024:
+            return (None, "exceeds Telegram 50 MB limit")
+
+        # Secret scan on text-like outbound documents (<= 512 KiB)
+        text_exts = {
+            ".txt",
+            ".md",
+            ".json",
+            ".yaml",
+            ".yml",
+            ".csv",
+            ".log",
+            ".py",
+            ".sh",
+            ".html",
+            ".xml",
+            ".conf",
+            ".ini",
+            ".toml",
+            ".js",
+            ".ts",
+            ".sql",
+        }
+        if resolved.suffix.lower() in text_exts and size <= 512 * 1024:
+            try:
+                content = resolved.read_text(encoding="utf-8", errors="ignore")
+                extra_secrets = [
+                    v
+                    for v in (
+                        os.environ.get("TELEGRAM_BOT_TOKEN", ""),
+                        os.environ.get("SUPERVISOR_TOKEN", ""),
+                        os.environ.get("HA_TOKEN", ""),
+                        os.environ.get("MEMORY_SYNC_TOKEN", ""),
+                    )
+                    if v
+                ]
+                hits = scan_for_secrets(content, extra_secrets=extra_secrets)
+                if hits:
+                    log.warning(
+                        "Blocked outbound file %s containing secret categories: %s",
+                        resolved.name,
+                        ", ".join(hits),
+                    )
+                    return (None, "blocked: potential secret detected")
+            except OSError:
+                pass
+
+        return (resolved, None)
+
+    async def _deliver_outbound_media(
+        self,
+        chat_id: int,
+        media_items: list[tuple[str, str, str]],
+        *,
+        thread_id: int | None,
+        business_connection_id: str | None,
+        reply_parameters: dict[str, Any] | None,
+    ) -> tuple[int, list[str]]:
+        """
+        Upload validated outbound media directives to Telegram.
+        Returns `(sent_count, failure_descriptions)`.
+        """
+        action_map = {
+            "photo": "upload_photo",
+            "document": "upload_document",
+            "audio": "upload_document",
+            "voice": "upload_voice",
+            "video": "upload_video",
+        }
+        sent_count = 0
+        failures: list[str] = []
+        max_items = 10
+
+        for idx, (kind, raw_path, raw_caption) in enumerate(media_items[:max_items]):
+            resolved, err = self._resolve_outbound_media_path(
+                raw_path, business_connection_id=business_connection_id
+            )
+            if resolved is None:
+                safe_name = Path(raw_path).name or "attachment"
+                log.warning("Skipping outbound %s (%s): %s", kind, safe_name, err)
+                failures.append(f"`{safe_name}` ({err})")
+                continue
+
+            effective_kind = kind
+            try:
+                file_size = resolved.stat().st_size
+            except OSError:
+                file_size = 0
+            if effective_kind == "photo" and file_size > 10 * 1024 * 1024:
+                effective_kind = "document"
+
+            caption_clean = sanitize_file_links(raw_caption).strip()
+            caption_html: str | None = None
+            caption_plain: str | None = None
+            if caption_clean:
+                caption_plain = truncate_utf16(caption_clean, 1024)
+                rendered = markdown_to_telegram_html(caption_clean)
+                if utf16_len(rendered) <= 1024:
+                    caption_html = rendered
+
+            item_reply = reply_parameters if (idx == 0 and sent_count == 0) else None
+            await self.tg.send_chat_action(
+                chat_id,
+                action_map.get(effective_kind, "upload_document"),
+                message_thread_id=thread_id or None,
+                business_connection_id=business_connection_id,
+            )
+
+            async def _send_one(use_kind: str, use_cap: str | None, use_pm: str | None) -> None:
+                kwargs: dict[str, Any] = {
+                    "caption": use_cap,
+                    "parse_mode": use_pm,
+                    "message_thread_id": thread_id or None,
+                    "business_connection_id": business_connection_id,
+                    "reply_parameters": item_reply,
+                }
+                if use_kind == "photo":
+                    await self.tg.send_photo(chat_id, resolved, **kwargs)
+                elif use_kind == "audio":
+                    await self.tg.send_audio(chat_id, resolved, **kwargs)
+                elif use_kind == "voice":
+                    await self.tg.send_voice(chat_id, resolved, **kwargs)
+                elif use_kind == "video":
+                    await self.tg.send_video(chat_id, resolved, **kwargs)
+                else:
+                    await self.tg.send_document(chat_id, resolved, **kwargs)
+
+            try:
+                try:
+                    await _send_one(
+                        effective_kind,
+                        caption_html or caption_plain,
+                        "HTML" if caption_html else None,
+                    )
+                except TelegramAPIError as exc:
+                    if exc.is_bad_request and caption_html is not None:
+                        # Retry with plain caption first; if photo/media still 400s, fall back to document
+                        try:
+                            await _send_one(effective_kind, caption_plain, None)
+                        except TelegramAPIError as exc2:
+                            if exc2.is_bad_request and effective_kind != "document":
+                                await _send_one("document", caption_plain, None)
+                            else:
+                                raise
+                    elif exc.is_bad_request and effective_kind != "document":
+                        log.info(
+                            "Telegram rejected %s as %s (%s); sending as document instead",
+                            resolved.name,
+                            effective_kind,
+                            exc.description,
+                        )
+                        await _send_one("document", caption_plain, None)
+                    else:
+                        raise
+                sent_count += 1
+            except Exception as exc:
+                log.warning("Failed sending outbound %s %s: %s", effective_kind, resolved.name, exc)
+                failures.append(f"`{resolved.name}` (upload failed)")
+
+        return (sent_count, failures)
+
     async def _run_agent_turn(
         self,
         *,
@@ -3460,17 +3726,18 @@ class BridgeBot:
                 reaction_task = asyncio.create_task(
                     self._set_group_reaction(chat_id, msg_id, self.group_processing_reaction)
                 )
-            if responder.transport in ("rich_draft", "plain_draft"):
+            if responder.transport in ("rich_draft", "plain_draft") or responder._private_persistent_edit:
                 bg_tasks.append(asyncio.create_task(responder.start_thinking()))
-            else:
-                typing_task = asyncio.create_task(
-                    self._typing_loop(
-                        chat_id,
-                        done_typing,
-                        thread_id=thread_id or None,
-                        business_connection_id=business_connection_id,
-                    )
+            # Always keep `typing...` active alongside drafts so reopening Telegram
+            # shows immediate activity in the chat header & list even before the next draft refresh.
+            typing_task = asyncio.create_task(
+                self._typing_loop(
+                    chat_id,
+                    done_typing,
+                    thread_id=thread_id or None,
+                    business_connection_id=business_connection_id,
                 )
+            )
 
         reply_params = (
             {"message_id": msg_id, "allow_sending_without_reply": True}
@@ -3581,9 +3848,10 @@ class BridgeBot:
                 if not sess.alive and self.prewarm_sessions > 0 and not business_connection_id:
                     asyncio.create_task(sess.prewarm())
                 try:
-                    if turn.text:
+                    partial_clean = strip_outbound_media_tags(turn.text or "")
+                    if partial_clean:
                         await responder.finalize(
-                            f"{turn.text}\n\n_(Generation stopped.)_",
+                            f"{partial_clean}\n\n_(Generation stopped.)_",
                             reply_parameters=reply_params,
                         )
                     else:
@@ -3631,39 +3899,89 @@ class BridgeBot:
                     usage.get("output_tokens", 0),
                 )
 
-                reply_body = turn.text or empty_fallback
-                try:
-                    await responder.finalize(reply_body, reply_parameters=reply_params)
-                    succeeded = True
-                except Exception as deliver_exc:
-                    log.warning(
-                        "Telegram delivery failed for session %s (%s); retrying once as plain text (keeping conversation_id)",
-                        sess.session_key,
-                        deliver_exc,
-                    )
+                clean_reply, media_items = extract_outbound_media(turn.text or "")
+                media_sent = 0
+                media_failures: list[str] = []
+
+                if clean_reply or not media_items:
+                    reply_body = clean_reply or empty_fallback
                     try:
-                        plain_text = sanitize_file_links(reply_body).strip() or empty_fallback
-                        rem = plain_text
-                        first_chunk = True
-                        while rem:
-                            chunk = truncate_utf16(rem, TELEGRAM_TEXT_MAX_LEN)
-                            rem = rem[len(chunk) :]
-                            await self.tg.send_message(
+                        await responder.finalize(reply_body, reply_parameters=reply_params)
+                        succeeded = True
+                    except Exception as deliver_exc:
+                        log.warning(
+                            "Telegram delivery failed for session %s (%s); retrying once as plain text (keeping conversation_id)",
+                            sess.session_key,
+                            deliver_exc,
+                        )
+                        try:
+                            plain_text = sanitize_file_links(reply_body).strip() or empty_fallback
+                            rem = plain_text
+                            first_chunk = True
+                            while rem:
+                                chunk = truncate_utf16(rem, TELEGRAM_TEXT_MAX_LEN)
+                                rem = rem[len(chunk) :]
+                                await self.tg.send_message(
+                                    chat_id,
+                                    chunk,
+                                    message_thread_id=thread_id or None,
+                                    business_connection_id=business_connection_id,
+                                    reply_parameters=reply_params if first_chunk else None,
+                                    link_preview_options={"is_disabled": True},
+                                )
+                                first_chunk = False
+                            succeeded = True
+                        except Exception as retry_exc:
+                            log.error(
+                                "Plain-text delivery retry also failed for session %s: %s",
+                                sess.session_key,
+                                retry_exc,
+                            )
+                else:
+                    # Media-only reply: stop any active draft/preview before uploading files
+                    await responder.lock_and_stop()
+                    if responder.edit_message_id is not None:
+                        attach_note = (
+                            f"Attached, {self._owner_addr()}."
+                            if self._is_butler_dm(chat_type, business_connection_id=business_connection_id)
+                            else "Attached."
+                        )
+                        try:
+                            await responder.finalize(attach_note, reply_parameters=reply_params)
+                        except Exception:
+                            pass
+
+                if media_items:
+                    media_sent, media_failures = await self._deliver_outbound_media(
+                        chat_id,
+                        media_items,
+                        thread_id=thread_id or None,
+                        business_connection_id=business_connection_id,
+                        reply_parameters=None if clean_reply else reply_params,
+                    )
+                    if media_sent > 0:
+                        succeeded = True
+                    if media_failures:
+                        note = "Could not attach: " + ", ".join(media_failures)
+                        try:
+                            await self.tg.send_formatted_text(
                                 chat_id,
-                                chunk,
+                                note,
+                                rich_mode="off",
                                 message_thread_id=thread_id or None,
                                 business_connection_id=business_connection_id,
-                                reply_parameters=reply_params if first_chunk else None,
-                                link_preview_options={"is_disabled": True},
+                                reply_parameters=None if (clean_reply or media_sent > 0) else reply_params,
                             )
-                            first_chunk = False
-                        succeeded = True
-                    except Exception as retry_exc:
-                        log.error(
-                            "Plain-text delivery retry also failed for session %s: %s",
-                            sess.session_key,
-                            retry_exc,
-                        )
+                            if not clean_reply and media_sent == 0:
+                                succeeded = True
+                        except Exception as note_exc:
+                            log.warning("Failed sending media error note: %s", note_exc)
+                    elif not clean_reply and media_sent == 0:
+                        try:
+                            await responder.finalize(empty_fallback, reply_parameters=reply_params)
+                            succeeded = True
+                        except Exception:
+                            pass
         finally:
             done_typing.set()
             if typing_task is not None:
@@ -4350,7 +4668,7 @@ class BridgeBot:
         await self._enforce_live_session_cap(sess.session_key)
         try:
             turn = await sess.ask(f"{envelope}\n{prompt_body}")
-            reply_text = turn.text or "Done."
+            reply_text = strip_outbound_media_tags(turn.text or "") or "Done."
             html_reply = markdown_to_telegram_html(reply_text)
             if utf16_len(html_reply) > TELEGRAM_TEXT_MAX_LEN:
                 html_reply = markdown_to_telegram_html(
@@ -4504,7 +4822,7 @@ class BridgeBot:
 
     async def run(self) -> None:
         log.info(
-            "Starting Antigravity Telegram Bridge v2.0.1 (allowed_users=%s, workdir=%s, mode=%s, streaming=%s, rich=%s, group_mode=%s)",
+            "Starting Antigravity Telegram Bridge v2.0.2 (allowed_users=%s, workdir=%s, mode=%s, streaming=%s, rich=%s, group_mode=%s)",
             sorted(self.allowed_users),
             self.workdir,
             self.agy_mode,

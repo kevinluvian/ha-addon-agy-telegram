@@ -174,6 +174,9 @@ _NON_IDEMPOTENT_METHODS: frozenset[str] = frozenset(
         "sendRichMessage",
         "sendDocument",
         "sendPhoto",
+        "sendAudio",
+        "sendVoice",
+        "sendVideo",
         "createForumTopic",
         "answerGuestQuery",
     }
@@ -1183,6 +1186,99 @@ class TelegramAPI:
         )
         file_tuple = await asyncio.to_thread(_load_file_input, photo, "photo.jpg")
         res = await self.call_multipart("sendPhoto", fields, {"photo": file_tuple})
+        return res["result"]
+
+    async def send_audio(
+        self,
+        chat_id: int | str | None,
+        audio: Path | str | tuple[str, bytes, str],
+        *,
+        caption: str | None = None,
+        parse_mode: str | None = None,
+        message_thread_id: int | None = None,
+        business_connection_id: str | None = None,
+        reply_parameters: dict[str, Any] | None = None,
+        reply_markup: dict[str, Any] | None = None,
+        ephemeral_message_parameters: dict[str, Any] | None = None,
+        disable_notification: bool | None = None,
+    ) -> dict[str, Any]:
+        fields = _strip_none(
+            {
+                "chat_id": chat_id,
+                "caption": caption,
+                "parse_mode": parse_mode,
+                "message_thread_id": message_thread_id,
+                "business_connection_id": business_connection_id,
+                "reply_parameters": reply_parameters,
+                "reply_markup": reply_markup,
+                "ephemeral_message_parameters": ephemeral_message_parameters,
+                "disable_notification": disable_notification,
+            }
+        )
+        file_tuple = await asyncio.to_thread(_load_file_input, audio, "audio.mp3")
+        res = await self.call_multipart("sendAudio", fields, {"audio": file_tuple})
+        return res["result"]
+
+    async def send_voice(
+        self,
+        chat_id: int | str | None,
+        voice: Path | str | tuple[str, bytes, str],
+        *,
+        caption: str | None = None,
+        parse_mode: str | None = None,
+        message_thread_id: int | None = None,
+        business_connection_id: str | None = None,
+        reply_parameters: dict[str, Any] | None = None,
+        reply_markup: dict[str, Any] | None = None,
+        ephemeral_message_parameters: dict[str, Any] | None = None,
+        disable_notification: bool | None = None,
+    ) -> dict[str, Any]:
+        fields = _strip_none(
+            {
+                "chat_id": chat_id,
+                "caption": caption,
+                "parse_mode": parse_mode,
+                "message_thread_id": message_thread_id,
+                "business_connection_id": business_connection_id,
+                "reply_parameters": reply_parameters,
+                "reply_markup": reply_markup,
+                "ephemeral_message_parameters": ephemeral_message_parameters,
+                "disable_notification": disable_notification,
+            }
+        )
+        file_tuple = await asyncio.to_thread(_load_file_input, voice, "voice.ogg")
+        res = await self.call_multipart("sendVoice", fields, {"voice": file_tuple})
+        return res["result"]
+
+    async def send_video(
+        self,
+        chat_id: int | str | None,
+        video: Path | str | tuple[str, bytes, str],
+        *,
+        caption: str | None = None,
+        parse_mode: str | None = None,
+        message_thread_id: int | None = None,
+        business_connection_id: str | None = None,
+        reply_parameters: dict[str, Any] | None = None,
+        reply_markup: dict[str, Any] | None = None,
+        ephemeral_message_parameters: dict[str, Any] | None = None,
+        disable_notification: bool | None = None,
+    ) -> dict[str, Any]:
+        fields = _strip_none(
+            {
+                "chat_id": chat_id,
+                "caption": caption,
+                "parse_mode": parse_mode,
+                "message_thread_id": message_thread_id,
+                "business_connection_id": business_connection_id,
+                "reply_parameters": reply_parameters,
+                "reply_markup": reply_markup,
+                "ephemeral_message_parameters": ephemeral_message_parameters,
+                "disable_notification": disable_notification,
+            }
+        )
+        file_tuple = await asyncio.to_thread(_load_file_input, video, "video.mp4")
+        res = await self.call_multipart("sendVideo", fields, {"video": file_tuple})
         return res["result"]
 
     # ------------------------------------------------------------------

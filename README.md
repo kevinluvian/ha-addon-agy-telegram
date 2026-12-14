@@ -1,11 +1,12 @@
-# Antigravity Telegram Bridge — Home Assistant OS Add-on (v2.0.1)
+# Antigravity Telegram Bridge — Home Assistant OS Add-on (v2.0.2)
 
 Run **Google Antigravity CLI (`agy`)** directly on **64-bit Home Assistant OS** (Raspberry Pi 3/4/5 `aarch64` or `amd64`) and chat with it from **Telegram** — with full **Telegram Bot API 10.5 AI Agents** support, low-latency streaming & session pre-warming, a refined **steward/butler persona**, **persistent cross-conversation memory** (with bi-directional private GitHub sync), and single-call local **Home Assistant** control via the Supervisor API.
 
-## Key Features (v2.0.1)
+## Key Features (v2.0.2)
 
 - **Telegram Bot API 10.5 AI Agents:**
-  - **Live Streaming Drafts & Native Stop:** Decoupled non-blocking flusher streams partial replies in real time via `sendRichMessageDraft` / `sendMessageDraft` with `<tg-thinking>` tool progress and a native **Stop** button (`stopped_message_generation`, preserving conversation context).
+  - **Live Streaming Drafts & Native Stop:** Decoupled non-blocking flusher streams partial replies in real time via `sendRichMessageDraft` / `sendMessageDraft` with `<tg-thinking>` tool progress, 4s elapsed-time heartbeat + live `typing…` indicator (reappearing quickly if you exit & reopen Telegram; or switch `streaming_mode: edit` for a 100% server-persisted bubble), and a native **Stop** button (`stopped_message_generation`, preserving conversation context).
+  - **Outbound Photos & Files:** Send generated images, HA camera snapshots, PDFs, audio, voice notes, or videos directly into Telegram via `[[send_photo:path | caption]]`, `[[send_document:path | caption]]`, `[[send_audio:...]]`, `[[send_voice:...]]`, `[[send_video:...]]`, or local Markdown images — with strict workspace allowlisting, secret scanning, and automatic `sendDocument` fallback (never exposing `TELEGRAM_BOT_TOKEN` to `agy`).
   - **Rich Messages & Safe HTML:** Automatically uses `sendRichMessage` (tables, headings, task lists, math, up to 32,768 chars) when helpful, with UTF-16-aware splitting, safe Markdown-to-Telegram HTML conversion, `file://` URI sanitization, and automatic plain-text fallback.
   - **Private-Chat Topics & Forum Supergroups:** Per-`(chat_id, message_thread_id)` isolated sessions (only treating `message_thread_id` as a topic when `is_topic_message` is true or in private chats), optional topic sidebar, and `/topic` management.
   - **Group Chat Support & Processing Reactions:** Configurable `group_mode` (`mention` | `all` | `off`), optional `allowed_group_ids`, configurable processing emoji reaction via `setMessageReaction` (e.g. `👀` or `🫡`, automatically cleared or updated on completion), and **ephemeral group commands** (`is_ephemeral: true`) so `/status`, `/model`, `/effort`, and `/memory` never leak private details into groups.

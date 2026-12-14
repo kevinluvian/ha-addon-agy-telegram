@@ -992,6 +992,68 @@ class TestUTF16AndMarkdownEdgeCases(unittest.TestCase):
         self.assertIn('<pre><code class="language-python">', html2)
         self.assertIn("End.", html2)
 
+    def test_extract_and_strip_outbound_media(self) -> None:
+        md = (
+            "Here is your banner:\n\n"
+            "[[send_photo:banner_640x360.png | **Description** banner]]\n"
+            "[[send_document:report.pdf]]\n"
+            "[[send_audio:clip.mp3 | Theme]]\n"
+            "[[send_voice:note.ogg]]\n"
+            "[[send_video:demo.mp4 | Walkthrough]]\n"
+            "![Local preview](shot.jpg)\n"
+            "![Web image](https://example.com/pic.png)\n"
+            "```markdown\n"
+            "[[send_photo:inside_code.png]]\n"
+            "![Inside code](code.png)\n"
+            "```\n"
+        )
+        cleaned, items = tg_format.extract_outbound_media(md)
+        self.assertEqual(
+            items,
+            [
+                ("photo", "banner_640x360.png", "**Description** banner"),
+                ("document", "report.pdf", ""),
+                ("audio", "clip.mp3", "Theme"),
+                ("voice", "note.ogg", ""),
+                ("video", "demo.mp4", "Walkthrough"),
+                ("photo", "shot.jpg", "Local preview"),
+            ],
+        )
+        self.assertIn("Here is your banner:", cleaned)
+        self.assertIn("![Web image](https://example.com/pic.png)", cleaned)
+        self.assertIn("[[send_photo:inside_code.png]]", cleaned)
+        self.assertNotIn("banner_640x360.png", cleaned)
+        self.assertNotIn("shot.jpg", cleaned)
+
+        # Streaming preview strips incomplete trailing directive too
+        partial = "Generated image.\n[[send_photo:banner_640"
+        self.assertEqual(tg_format.strip_outbound_media_tags(partial), "Generated image.")
+
+
+class TestOutboundMediaAPI(unittest.IsolatedAsyncioTestCase):
+    async def test_send_audio_voice_video_multipart(self) -> None:
+        api = TelegramAPI("12345:TOKEN")
+        recorded: list[tuple[str, dict[str, Any], list[str]]] = []
+
+        async def _fake_multipart(
+            method: str,
+            fields: dict[str, Any],
+            files: dict[str, tuple[str, bytes, str]],
+            timeout: float = 60.0,
+        ) -> dict[str, Any]:
+            recorded.append((method, fields, list(files.keys())))
+            return {"ok": True, "result": {"message_id": 1}}
+
+        api.call_multipart = _fake_multipart  # type: ignore[method-assign]
+        await api.send_audio(10, ("a.mp3", b"MP3", "audio/mpeg"), caption="Track")
+        await api.send_voice(10, ("v.ogg", b"OGG", "audio/ogg"), message_thread_id=42)
+        await api.send_video(10, ("m.mp4", b"MP4", "video/mp4"), caption="Clip")
+
+        self.assertEqual([r[0] for r in recorded], ["sendAudio", "sendVoice", "sendVideo"])
+        self.assertEqual([r[2] for r in recorded], [["audio"], ["voice"], ["video"]])
+        self.assertEqual(recorded[1][1]["message_thread_id"], 42)
+        api.close()
+
 
 if __name__ == "__main__":
     unittest.main()

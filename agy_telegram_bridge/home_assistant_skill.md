@@ -64,3 +64,4 @@ curl -sS -H "Authorization: Bearer $SUPERVISOR_TOKEN" \
 4. **Handle offline entities calmly:** If an entity is `unavailable` or `unknown` (or documented as physical-only/broken in household notes), do not retry blindly — report its status plainly.
 5. **Confirm sensitive or disruptive actions:** Ask calmly before restarting Home Assistant, editing/deleting automations or dashboards, unlocking locks / disarming security, or toggling critical loads.
 6. **Verify after changes:** Always confirm the resulting entity state (returned automatically by `ha-ctl call`, or via `ha-ctl get <entity_id>`) before reporting completion.
+7. **Camera snapshots:** To show a live camera image in Telegram, save `curl -sS -H "Authorization: Bearer $SUPERVISOR_TOKEN" "http://supervisor/core/api/camera_proxy/camera.<id>" -o snapshot.jpg` in the workspace and include `[[send_photo:snapshot.jpg | Camera snapshot]]` in your reply.

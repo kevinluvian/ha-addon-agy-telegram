@@ -1023,3 +1023,139 @@ def flatten_rich_message(rich_msg: dict[str, Any] | None) -> str:
     if rich_msg.get("text"):
         return _flatten_rich_text(rich_msg["text"]).strip()
     return ""
+
+
+# ---------------------------------------------------------------------------
+# Outbound media directive parsing (`[[send_photo:path | caption]]`, etc.)
+# ---------------------------------------------------------------------------
+
+_OUTBOUND_MEDIA_DIRECTIVE_RE = re.compile(
+    r"\[\[\s*send_(photo|document|audio|voice|video)\s*:\s*([^\]\n]+?)\s*\]\]",
+    re.IGNORECASE,
+)
+_OUTBOUND_PARTIAL_TAIL_RE = re.compile(
+    r"\[\[\s*send_(?:photo|document|audio|voice|video)?[^\]]*$",
+    re.IGNORECASE,
+)
+_LOCAL_MD_IMAGE_RE = re.compile(r"!\[([^\]]*)\]\(([^)\n]+)\)")
+_IMAGE_EXTS: frozenset[str] = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif"})
+
+
+def _split_fenced_segments(text: str) -> list[tuple[bool, str]]:
+    """Split text into `(is_fenced_code, segment)` tuples so code blocks stay untouched."""
+    segments: list[tuple[bool, str]] = []
+    cur: list[str] = []
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    for line in text.splitlines(keepends=True):
+        stripped = line.lstrip()
+        if not in_fence:
+            m = re.match(r"^(`{3,}|~{3,})", stripped)
+            if m:
+                if cur:
+                    segments.append((False, "".join(cur)))
+                    cur = []
+                in_fence = True
+                fence_char = m.group(1)[0]
+                fence_len = len(m.group(1))
+                cur.append(line)
+            else:
+                cur.append(line)
+        else:
+            cur.append(line)
+            if re.match(rf"^{re.escape(fence_char)}{{{fence_len},}}\s*$", stripped):
+                segments.append((True, "".join(cur)))
+                cur = []
+                in_fence = False
+    if cur:
+        segments.append((in_fence, "".join(cur)))
+    return segments
+
+
+def _clean_media_target(raw_target: str) -> str:
+    target = raw_target.strip()
+    if len(target) >= 2 and target[0] == target[-1] and target[0] in ("'", '"', "`"):
+        target = target[1:-1].strip()
+    if target.lower().startswith("file://"):
+        target = target[7:]
+        # Handle file://localhost/path
+        if target.lower().startswith("localhost/"):
+            target = target[len("localhost") :]
+    return target.strip()
+
+
+def extract_outbound_media(markdown: str) -> tuple[str, list[tuple[str, str, str]]]:
+    """
+    Extract outbound Telegram media directives outside fenced code blocks.
+
+    Supports:
+      - `[[send_photo:path/to/file.png]]` or `[[send_photo:path/to/file.png | caption]]`
+      - `[[send_document:path | caption]]`, `[[send_audio:...]]`, `[[send_voice:...]]`, `[[send_video:...]]`
+      - Local Markdown images `![caption](local/path.png)` (non-HTTP/HTTPS image paths)
+
+    Returns `(cleaned_markdown, items)` where each item is `(kind, path, caption)`.
+    """
+    if not markdown:
+        return ("", [])
+
+    items: list[tuple[str, str, str]] = []
+    out_parts: list[str] = []
+
+    for is_fence, seg in _split_fenced_segments(markdown):
+        if is_fence:
+            out_parts.append(seg)
+            continue
+
+        def _replace_directive(m: re.Match[str]) -> str:
+            kind = m.group(1).lower()
+            body = m.group(2).strip()
+            if "|" in body:
+                raw_path, raw_cap = body.split("|", 1)
+                caption = raw_cap.strip()
+            else:
+                raw_path, caption = body, ""
+            path_str = _clean_media_target(raw_path)
+            if path_str:
+                items.append((kind, path_str, caption))
+            return ""
+
+        cleaned = _OUTBOUND_MEDIA_DIRECTIVE_RE.sub(_replace_directive, seg)
+
+        def _replace_local_img(m: re.Match[str]) -> str:
+            alt = m.group(1).strip()
+            raw_target = m.group(2).strip()
+            # Ignore web/data/tg URLs
+            low = raw_target.lower()
+            if low.startswith(("http://", "https://", "data:", "tg://")):
+                return m.group(0)
+            # Strip optional Markdown title: `path "title"`
+            if " " in raw_target and not raw_target.lower().startswith("file://"):
+                first, rest = raw_target.split(" ", 1)
+                if rest.strip().startswith(('"', "'")):
+                    raw_target = first
+            path_str = _clean_media_target(raw_target)
+            ext = ("." + path_str.rsplit(".", 1)[-1].lower()) if "." in path_str else ""
+            if path_str and ext in _IMAGE_EXTS:
+                items.append(("photo", path_str, alt))
+                return ""
+            return m.group(0)
+
+        cleaned = _LOCAL_MD_IMAGE_RE.sub(_replace_local_img, cleaned)
+        out_parts.append(cleaned)
+
+    cleaned_text = "".join(out_parts)
+    # Collapse excessive blank lines left where directives sat on their own lines
+    cleaned_text = re.sub(r"\n{3,}", "\n\n", cleaned_text).strip()
+    return (cleaned_text, items)
+
+
+def strip_outbound_media_tags(markdown: str) -> str:
+    """Strip completed and in-flight `[[send_...]]` tags for clean streaming previews."""
+    if not markdown:
+        return ""
+    cleaned, _ = extract_outbound_media(markdown)
+    # Also hide an incomplete trailing `[[send_photo:...` while streaming tokens
+    cleaned = _OUTBOUND_PARTIAL_TAIL_RE.sub("", cleaned)
+    return cleaned.strip()
+

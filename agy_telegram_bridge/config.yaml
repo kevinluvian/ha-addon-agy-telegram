@@ -1,5 +1,5 @@
 name: "Antigravity Telegram Bridge"
-version: "2.0.1"
+version: "2.0.2"
 slug: "agy_telegram_bridge"
 description: "Google Antigravity CLI (agy) Telegram AI Agent bridge with streaming, persistent memory, and local Home Assistant control"
 arch:

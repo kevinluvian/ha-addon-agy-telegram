@@ -155,6 +155,36 @@ class MockTelegramAPI:
         self.msg_seq += 1
         return [{"message_id": self.msg_seq, "chat": {"id": chat_id}}]
 
+    async def send_photo(self, chat_id: int | str | None, photo: Any, **kwargs: Any) -> dict[str, Any]:
+        self.calls.append(("sendPhoto", {"chat_id": chat_id, "photo": str(photo), **kwargs}))
+        self._maybe_fail("sendPhoto")
+        self.msg_seq += 1
+        return {"message_id": self.msg_seq, "chat": {"id": chat_id}}
+
+    async def send_document(self, chat_id: int | str | None, document: Any, **kwargs: Any) -> dict[str, Any]:
+        self.calls.append(("sendDocument", {"chat_id": chat_id, "document": str(document), **kwargs}))
+        self._maybe_fail("sendDocument")
+        self.msg_seq += 1
+        return {"message_id": self.msg_seq, "chat": {"id": chat_id}}
+
+    async def send_audio(self, chat_id: int | str | None, audio: Any, **kwargs: Any) -> dict[str, Any]:
+        self.calls.append(("sendAudio", {"chat_id": chat_id, "audio": str(audio), **kwargs}))
+        self._maybe_fail("sendAudio")
+        self.msg_seq += 1
+        return {"message_id": self.msg_seq, "chat": {"id": chat_id}}
+
+    async def send_voice(self, chat_id: int | str | None, voice: Any, **kwargs: Any) -> dict[str, Any]:
+        self.calls.append(("sendVoice", {"chat_id": chat_id, "voice": str(voice), **kwargs}))
+        self._maybe_fail("sendVoice")
+        self.msg_seq += 1
+        return {"message_id": self.msg_seq, "chat": {"id": chat_id}}
+
+    async def send_video(self, chat_id: int | str | None, video: Any, **kwargs: Any) -> dict[str, Any]:
+        self.calls.append(("sendVideo", {"chat_id": chat_id, "video": str(video), **kwargs}))
+        self._maybe_fail("sendVideo")
+        self.msg_seq += 1
+        return {"message_id": self.msg_seq, "chat": {"id": chat_id}}
+
     async def get_file(self, file_id: str) -> dict[str, Any]:
         self.calls.append(("getFile", {"file_id": file_id}))
         return {"file_id": file_id, "file_size": 128, "file_path": f"files/{file_id}.jpg"}
@@ -1786,6 +1816,261 @@ class TestBotIntegration(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(err_replies), 1)
             self.assertNotIn("Master", err_replies[0])
             self.assertNotIn("Alex", err_replies[0])
+            await bot.shutdown()
+
+    async def test_v202_outbound_media_delivery_security_and_fallback(self) -> None:
+        """
+        v2.0.2: Outbound photos/files via [[send_photo:...]], [[send_document:...]], and local
+        ![alt](img.png) work end-to-end, auto-fallback sendPhoto 400 -> sendDocument, skip
+        empty text on media-only replies, and block traversal/sensitive/secret/cross-sandbox paths.
+        """
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ws = root / "workspace"
+            ws.mkdir(parents=True, exist_ok=True)
+            (ws / "banner.png").write_bytes(b"\x89PNG\r\n\x1a\nFAKEPNG")
+            (ws / "snap.jpg").write_bytes(b"\xff\xd8\xffFAKEJPG")
+            (ws / "notes.md").write_text("# Clean summary\nAll lights nominal.\n", encoding="utf-8")
+            (ws / ".env").write_text("SECRET=1\n", encoding="utf-8")
+            # Synthetic secret constructed via concatenation so repo scanner stays clean
+            fake_pat = "ghp" + "_" + ("A" * 36)
+            (ws / "leaked.txt").write_text(f"token={fake_pat}\n", encoding="utf-8")
+            (ws / "memory" / ".git").mkdir(parents=True, exist_ok=True)
+            (ws / "memory" / ".git" / "config").write_text("[core]\n", encoding="utf-8")
+            outside = root / "outside.png"
+            outside.write_bytes(b"\x89PNG\r\n\x1a\nOUTSIDE")
+
+            fake_agy = _write_fake_agy_script(
+                root,
+                "fake_agy_media.py",
+                """
+                import json, sys
+                print(json.dumps({"event": "init", "conversation_id": "conv-media", "init": {}}), flush=True)
+                for line in sys.stdin:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    msg = json.loads(line)
+                    txt = msg["message"]["content"]
+                    if "MEDIA_ONLY" in txt:
+                        resp = "[[send_photo:banner.png | Pure image]]"
+                    elif "LOCAL_MD_IMG" in txt:
+                        resp = "Snapshot ready:\\n![Front camera](snap.jpg)"
+                    else:
+                        resp = (
+                            "Generated your banner, Master Alex.\\n\\n"
+                            "[[send_photo:banner.png | **640x360** Banner]]\\n"
+                            "[[send_document:notes.md | Notes]]"
+                        )
+                    print(json.dumps({"event": "step_update", "step_update": {"step_index": 1, "state": "DONE", "step_type": "agent_response", "text_delta": resp}}), flush=True)
+                    print(json.dumps({"event": "result", "result": {"conversation_id": "conv-media", "status": "SUCCESS", "response": resp, "num_turns": 1}}), flush=True)
+                """,
+            )
+
+            bot, tg = _make_bot(
+                root,
+                {
+                    "AGY_BIN": fake_agy,
+                    "OWNER_NAME": "Alex",
+                    "PERSONA_STYLE": "butler",
+                    "STREAMING_MODE": "auto",
+                },
+            )
+            await bot.bootstrap()
+
+            # 1. Text + photo + document turn
+            await bot.process_update(
+                {
+                    "update_id": 1,
+                    "message": {
+                        "message_id": 10,
+                        "chat": {"id": 100, "type": "private"},
+                        "from": {"id": 100, "first_name": "Alex"},
+                        "text": "make a banner",
+                    },
+                }
+            )
+            texts = [p["text"] for m, p in tg.calls if m == "sendFormattedText"]
+            photos = [p for m, p in tg.calls if m == "sendPhoto"]
+            docs = [p for m, p in tg.calls if m == "sendDocument"]
+            self.assertEqual(len(texts), 1)
+            self.assertNotIn("[[send_photo", texts[0])
+            self.assertEqual(len(photos), 1)
+            self.assertTrue(photos[0]["photo"].endswith("banner.png"))
+            self.assertEqual(photos[0]["parse_mode"], "HTML")
+            self.assertIn("<b>640x360</b>", photos[0]["caption"])
+            self.assertEqual(len(docs), 1)
+            self.assertTrue(docs[0]["document"].endswith("notes.md"))
+
+            # 2. Media-only reply skips empty text bubble + sendPhoto 400 falls back to sendDocument!
+            tg.calls.clear()
+            tg.queue_error("sendPhoto", TelegramAPIError("sendPhoto", 400, "Bad Request: PHOTO_INVALID_DIMENSIONS"))
+            tg.queue_error("sendPhoto", TelegramAPIError("sendPhoto", 400, "Bad Request: PHOTO_INVALID_DIMENSIONS"))
+            await bot.process_update(
+                {
+                    "update_id": 2,
+                    "message": {
+                        "message_id": 11,
+                        "chat": {"id": 100, "type": "private"},
+                        "from": {"id": 100, "first_name": "Alex"},
+                        "text": "MEDIA_ONLY",
+                    },
+                }
+            )
+            self.assertEqual([m for m, _ in tg.calls if m == "sendFormattedText"], [])
+            self.assertGreaterEqual(len([m for m, _ in tg.calls if m == "sendPhoto"]), 1)
+            fallback_docs = [p for m, p in tg.calls if m == "sendDocument"]
+            self.assertEqual(len(fallback_docs), 1)
+            self.assertTrue(fallback_docs[0]["document"].endswith("banner.png"))
+            self.assertEqual(fallback_docs[0]["caption"], "Pure image")
+
+            # 3. Local Markdown image `![Front camera](snap.jpg)` auto-attaches via sendPhoto
+            tg.calls.clear()
+            await bot.process_update(
+                {
+                    "update_id": 3,
+                    "message": {
+                        "message_id": 12,
+                        "chat": {"id": 100, "type": "private"},
+                        "from": {"id": 100, "first_name": "Alex"},
+                        "text": "LOCAL_MD_IMG",
+                    },
+                }
+            )
+            photos3 = [p for m, p in tg.calls if m == "sendPhoto"]
+            self.assertEqual(len(photos3), 1)
+            self.assertTrue(photos3[0]["photo"].endswith("snap.jpg"))
+            self.assertEqual(photos3[0]["caption"], "Front camera")
+
+            # 4. Security boundaries on _resolve_outbound_media_path
+            for bad_path in (
+                "../outside.png",
+                str(outside),
+                ".env",
+                "memory/.git/config",
+                "leaked.txt",
+            ):
+                resolved, err = bot._resolve_outbound_media_path(bad_path)
+                self.assertIsNone(resolved, f"Expected {bad_path} to be blocked, got {resolved}")
+                self.assertIsNotNone(err)
+
+            # Business chat cannot access owner's workspace file!
+            biz_res, biz_err = bot._resolve_outbound_media_path(
+                str(ws / "banner.png"), business_connection_id="bc_1"
+            )
+            self.assertIsNone(biz_res)
+            self.assertIn("outside", biz_err or "")
+            await bot.shutdown()
+
+    async def test_v202_draft_elapsed_heartbeat_typing_and_private_persistent_edit(self) -> None:
+        """
+        v2.0.2: Draft heartbeat defaults to 4.0s with elapsed time suffix so drafts redraw
+        quickly after exiting/reopening Telegram; typing indicator runs alongside drafts;
+        private `streaming_mode=edit` sends an immediate persistent Thinking message.
+        """
+        import time as _time
+
+        tg = MockTelegramAPI()
+        resp = StreamResponder(
+            tg,  # type: ignore[arg-type]
+            chat_id=100,
+            chat_type="private",
+            thread_id=None,
+            reply_to_msg_id=1,
+            business_connection_id=None,
+            streaming_mode="auto",
+            rich_mode="auto",
+            show_tool_activity=True,
+            draft_id=901,
+        )
+        self.assertEqual(resp.heartbeat_sec, 4.0)
+        # Simulate 12 seconds elapsed -> <tg-thinking> includes (12s) so Telegram pushes fresh update
+        resp._started_ts = _time.monotonic() - 12.2
+        await resp.start_thinking()
+        await resp.lock_and_stop()
+        draft_calls = [p for m, p in tg.calls if m == "sendRichMessageDraft"]
+        self.assertGreaterEqual(len(draft_calls), 1)
+        self.assertIn("Thinking… (12s)", draft_calls[0]["rich_message"]["html"])
+
+        # Streaming preview hides incomplete [[send_photo:... directives
+        resp._locked = False
+        resp._buffer = ["Here is the picture.\n[[send_photo:banner"]
+        self.assertNotIn("send_photo", resp._render_rich_draft_html())
+
+        # Private `streaming_mode=edit` immediately posts a server-persisted Thinking bubble
+        tg_edit = MockTelegramAPI()
+        resp_edit = StreamResponder(
+            tg_edit,  # type: ignore[arg-type]
+            chat_id=100,
+            chat_type="private",
+            thread_id=None,
+            reply_to_msg_id=2,
+            business_connection_id=None,
+            streaming_mode="edit",
+            rich_mode="auto",
+            show_tool_activity=True,
+            draft_id=None,
+        )
+        await resp_edit.start_thinking()
+        self.assertIsNotNone(resp_edit.edit_message_id)
+        sent_msgs = [p["text"] for m, p in tg_edit.calls if m == "sendMessage"]
+        self.assertEqual(len(sent_msgs), 1)
+        self.assertIn("Thinking", sent_msgs[0])
+        await resp_edit.finalize("All done, Master Alex.")
+        edited_msgs = [p for m, p in tg_edit.calls if m == "editMessageText"]
+        self.assertEqual(len(edited_msgs), 1)
+        self.assertIn("All done, Master Alex.", edited_msgs[0]["text"])
+
+        # Group `streaming_mode=edit` must NOT send a placeholder Thinking message!
+        tg_grp = MockTelegramAPI()
+        resp_grp = StreamResponder(
+            tg_grp,  # type: ignore[arg-type]
+            chat_id=-1001,
+            chat_type="supergroup",
+            thread_id=None,
+            reply_to_msg_id=3,
+            business_connection_id=None,
+            streaming_mode="edit",
+            rich_mode="auto",
+            show_tool_activity=True,
+            draft_id=None,
+        )
+        await resp_grp.start_thinking()
+        self.assertIsNone(resp_grp.edit_message_id)
+        self.assertEqual([m for m, _ in tg_grp.calls if m == "sendMessage"], [])
+        await resp_grp.lock_and_stop()
+
+        # Verify `_run_agent_turn` emits `sendChatAction("typing")` even in `rich_draft` mode!
+        with tempfile.TemporaryDirectory() as td:
+            fake_agy = _write_fake_agy_script(
+                Path(td),
+                "fake_agy_typing.py",
+                """
+                import json, sys, time
+                print(json.dumps({"event": "init", "conversation_id": "conv-typ", "init": {}}), flush=True)
+                for line in sys.stdin:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    time.sleep(0.08)
+                    print(json.dumps({"event": "result", "result": {"conversation_id": "conv-typ", "status": "SUCCESS", "response": "Done.", "num_turns": 1}}), flush=True)
+                """,
+            )
+            bot, tg_bot = _make_bot(Path(td), {"AGY_BIN": fake_agy, "STREAMING_MODE": "auto"})
+            await bot.bootstrap()
+            await bot.process_update(
+                {
+                    "update_id": 50,
+                    "message": {
+                        "message_id": 50,
+                        "chat": {"id": 100, "type": "private"},
+                        "from": {"id": 100, "first_name": "Alex"},
+                        "text": "check status",
+                    },
+                }
+            )
+            actions = [p["action"] for m, p in tg_bot.calls if m == "sendChatAction"]
+            self.assertIn("typing", actions)
             await bot.shutdown()
 
 
