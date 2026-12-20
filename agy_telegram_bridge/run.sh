@@ -116,6 +116,7 @@ export BWS_ACCESS_TOKEN="$(read_opt bws_access_token "")"
 export BWS_PROJECT_ID="$(read_opt bws_project_id "")"
 export BWS_SERVER_URL="$(read_opt bws_server_url "")"
 export CHROMIUM_CDP_URL="$(read_opt chromium_cdp_url "")"
+export CHROMIUM_ADDON_SLUG="$(read_opt chromium_addon_slug "")"
 
 # Sync or remove managed local Home Assistant skill (Audit P1 #24: remove when disabled)
 SKILL_DIR="${HOME}/.gemini/skills/home-assistant"

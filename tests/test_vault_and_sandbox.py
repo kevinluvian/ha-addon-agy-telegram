@@ -222,12 +222,16 @@ class _MockCdpServer:
         tab_url: str = "https://portal.example.com/login",
         live_url: str | None = None,
         password_input_type: str = "password",
+        split_boxes: int = 0,
     ) -> None:
         self.tab_url = tab_url
         self.live_url = live_url if live_url is not None else tab_url
         self.password_input_type = password_input_type
+        self.split_boxes = int(split_boxes)
         self.port = _find_free_port()
         self.inserted_texts: list[str] = []
+        self.split_focus_indices: list[int] = []
+        self.eval_expressions: list[str] = []
         self.seen_hosts: list[str] = []
         self.submitted = False
         self._server: asyncio.AbstractServer | None = None
@@ -322,7 +326,7 @@ class _MockCdpServer:
                 )
                 await writer.drain()
 
-                last_len = 0
+                total_len = 0
                 while True:
                     opcode, data = await self._ws_read_frame(reader)
                     if opcode == 0x8:
@@ -334,21 +338,49 @@ class _MockCdpServer:
 
                     if method == "Runtime.evaluate":
                         expr = str(params.get("expression") or "")
+                        self.eval_expressions.append(expr)
                         if expr == "window.location.href":
                             val: Any = self.live_url
                         elif "document.activeElement" in expr:
                             val = self.password_input_type == "password"
+                        elif "Split input index out of range" in expr:
+                            # _JS_FOCUS_SPLIT_BOX
+                            m_idx = expr.rsplit("(", 1)[-1].rstrip(")")
+                            idx_val = int(m_idx)
+                            self.split_focus_indices.append(idx_val)
+                            val = {"ok": True, "idx": idx_val}
                         elif "__agyVaultTarget" in expr and "expectedLen" in expr:
-                            val = {"ok": last_len > 0, "len": last_len, "matched": True}
+                            val = {
+                                "ok": total_len > 0,
+                                "len": total_len,
+                                "matched": True,
+                                "split_boxes": self.split_boxes if self.split_boxes > 1 else 0,
+                            }
+                            total_len = 0
                         elif "__agyVaultTarget" in expr:
                             # _JS_FOCUS_FIELD
+                            total_len = 0
                             if '"password"' in expr and self.password_input_type != "password":
                                 val = {
                                     "ok": False,
                                     "error": f'Refused: password target must be <input type="password"> (got type={self.password_input_type}).',
                                 }
+                            elif self.split_boxes > 1 and any(
+                                m in expr for m in ('"totp"', '"otp"', '"pin"')
+                            ):
+                                val = {
+                                    "ok": True,
+                                    "count": self.split_boxes,
+                                    "split": True,
+                                    "type": "tel",
+                                }
                             else:
-                                val = {"ok": True, "type": self.password_input_type}
+                                val = {
+                                    "ok": True,
+                                    "count": 1,
+                                    "split": False,
+                                    "type": self.password_input_type,
+                                }
                         elif "button_click" in expr:
                             self.submitted = True
                             val = {"ok": True, "method": "button_click"}
@@ -360,7 +392,7 @@ class _MockCdpServer:
                     elif method == "Input.insertText":
                         txt = str(params.get("text") or "")
                         self.inserted_texts.append(txt)
-                        last_len = len(txt)
+                        total_len += len(txt)
                         await self._ws_send_text(writer, json.dumps({"id": mid, "result": {}}))
                     else:
                         await self._ws_send_text(writer, json.dumps({"id": mid, "result": {}}))
@@ -965,6 +997,463 @@ class TestVaultBrokerCdpIngressAndZeroLeak(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(bot._vault_ingress_url(), "https://example.com/app/test_agy_bridge/ingress")
             bot.ha_addon_slug = ""
             self.assertEqual(bot._vault_ingress_url(), "https://example.com/config/apps")
+
+    async def test_otp_and_browser_action_parsers_and_preview_stripping(self) -> None:
+        """Verify [[request_otp:...]] and [[request_browser_action:...]] extract cleanly, preserve fences, and strip previews."""
+        sample = (
+            "Please verify the login:\n"
+            "```text\n"
+            "[[request_otp: Fenced Ignore | ignored.example.com]]\n"
+            "[[request_browser_action: Fenced Ignore | ignored.example.com]]\n"
+            "```\n"
+            "[[request_otp: Portal SMS Code | portal.example.com, sso.example.com]]\n"
+            "[[request_browser_action: Complete the slider puzzle | portal.example.com]]"
+        )
+        c1, otps = tg_format.extract_otp_requests(sample)
+        self.assertEqual(otps, [("Portal SMS Code", ["portal.example.com", "sso.example.com"])])
+        self.assertIn("Fenced Ignore", c1)
+        c2, actions = tg_format.extract_browser_action_requests(c1)
+        self.assertEqual(actions, [("Complete the slider puzzle", "portal.example.com")])
+        self.assertNotIn("Complete the slider puzzle", c2)
+        self.assertIn("Fenced Ignore", c2)
+
+        # In-flight streaming preview stripping hides incomplete directive tails
+        for partial in (
+            "Working on login...\n[[request_otp: SMS",
+            "Almost there...\n[[request_browser_action: Slide",
+            "Need password...\n[[request_credential: foo | Bar",
+        ):
+            stripped = tg_format.strip_vault_request_tags(partial)
+            self.assertNotIn("[[request_", stripped)
+
+    async def test_static_pin_and_split_box_cdp_injection_zero_leak(self) -> None:
+        """Verify static PIN storage, 6-box split CDP digit-by-digit injection, length guard, and zero leakage."""
+        tok = "0.11111111-2222-3333-4444-555555555555.SYNTHETIC_TOK_PIN:SYNTHETIC_KEY_PIN"
+        canary_pin = "948271"
+        canary_pw = "CANARY_PW_STATIC_PIN_TEST"
+
+        log_buf = io.StringIO()
+        log_handler = logging.StreamHandler(log_buf)
+        log_handler.setLevel(logging.DEBUG)
+        root_logger = logging.getLogger()
+        old_level = root_logger.level
+        root_logger.setLevel(logging.DEBUG)
+        root_logger.addHandler(log_handler)
+
+        cdp = _MockCdpServer(tab_url="https://portal.example.com/pin", split_boxes=6)
+        await cdp.start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                td_p = Path(td)
+                fake_bws = _write_fake_bws(td_p, td_p / "bws_pin.json", name="fake_bws_pin")
+                bws = vault_broker.BwsClient(access_token=tok, project_id="proj-1", bws_bin=fake_bws)
+                sock_path = str(td_p / "vault_pin.sock")
+                broker = vault_broker.VaultBroker(
+                    bws=bws,
+                    cdp=vault_broker.CdpCredentialInjector(f"http://127.0.0.1:{cdp.port}"),
+                    socket_path=sock_path,
+                )
+                await broker.start_socket_server()
+                try:
+                    meta = await broker.save_from_ui(
+                        key="login/wallet",
+                        label="Wallet Portal",
+                        domains="portal.example.com",
+                        username="alice",
+                        password=canary_pw,
+                        pin=canary_pin,
+                    )
+                    self.assertTrue(meta["has_pin"])
+                    listed = await bws.list_metadata()
+                    self.assertEqual(len(listed), 1)
+                    self.assertTrue(listed[0]["has_pin"])
+                    self.assertNotIn(canary_pin, json.dumps(listed))
+
+                    # Fill via CLI socket (`vault-fill --secret login/wallet --pin-only --submit`)
+                    fill_resp = await asyncio.to_thread(
+                        vault_cli._send_broker_request,
+                        {
+                            "action": "fill",
+                            "secret": "login/wallet",
+                            "fill_username": False,
+                            "fill_password": False,
+                            "fill_totp": False,
+                            "fill_pin": True,
+                            "submit": True,
+                        },
+                        sock_path,
+                    )
+                    self.assertTrue(fill_resp["ok"], fill_resp)
+                    self.assertEqual(fill_resp["filled"], ["pin"])
+                    self.assertEqual(fill_resp["split_boxes"], 6)
+                    self.assertTrue(fill_resp["submitted"])
+                    self.assertEqual(cdp.split_focus_indices, [0, 1, 2, 3, 4, 5])
+                    self.assertEqual(cdp.inserted_texts, ["9", "4", "8", "2", "7", "1"])
+
+                    # PIN digits MUST NEVER appear in any JS Runtime.evaluate source string
+                    all_evals = "\n".join(cdp.eval_expressions)
+                    self.assertNotIn(canary_pin, all_evals)
+                    self.assertNotIn(canary_pin, json.dumps(fill_resp))
+                    self.assertNotIn(canary_pin, log_buf.getvalue())
+                    self.assertNotIn(canary_pw, log_buf.getvalue())
+
+                    # Too-long PIN (> 6 boxes) fails closed
+                    await broker.save_from_ui(
+                        key="login/wallet",
+                        label="Wallet Portal",
+                        domains="portal.example.com",
+                        username="alice",
+                        password=canary_pw,
+                        pin="1234567",
+                    )
+                    too_long = await broker.handle_broker_request(
+                        {
+                            "action": "fill",
+                            "secret": "login/wallet",
+                            "fill_username": False,
+                            "fill_password": False,
+                            "fill_pin": True,
+                        }
+                    )
+                    self.assertFalse(too_long["ok"])
+                    self.assertIn("exceeds 6 split input boxes", too_long["error"])
+                finally:
+                    await broker.stop_socket_server()
+        finally:
+            await cdp.stop()
+            root_logger.removeHandler(log_handler)
+            root_logger.setLevel(old_level)
+
+    async def test_ephemeral_otp_directive_blind_inject_and_redirect_guard(self) -> None:
+        """Full E2E test of [[request_otp:...]] -> Vault UI /api/vault/inject-otp -> split CDP -> agy resume (zero leak)."""
+        canary_otp = "654321"
+        tok = "0.11111111-2222-3333-4444-555555555555.SYNTHETIC_TOK_OTP:SYNTHETIC_KEY_OTP"
+
+        log_buf = io.StringIO()
+        log_handler = logging.StreamHandler(log_buf)
+        log_handler.setLevel(logging.DEBUG)
+        root_logger = logging.getLogger()
+        old_level = root_logger.level
+        root_logger.setLevel(logging.DEBUG)
+        root_logger.addHandler(log_handler)
+
+        cdp = _MockCdpServer(tab_url="https://portal.example.com/verify", split_boxes=6)
+        await cdp.start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                td_p = Path(td)
+                fake_bws = _write_fake_bws(td_p, td_p / "bws_otp.json", name="fake_bws_otp")
+                prompts_file = td_p / "otp_prompts.jsonl"
+                fake_agy = _write_fake_agy_script(
+                    td_p,
+                    "fake_agy_otp.py",
+                    f"""
+                    import json, sys
+                    from pathlib import Path
+                    LOG = Path({str(prompts_file)!r})
+                    print(json.dumps({{"event": "init", "conversation_id": "conv-otp", "init": {{}}}}), flush=True)
+                    for line in sys.stdin:
+                        line = line.strip()
+                        if not line: continue
+                        content = json.loads(line)["message"]["content"]
+                        with LOG.open("a", encoding="utf-8") as fh:
+                            fh.write(json.dumps(content) + "\\n")
+                        if "login now" in content.lower():
+                            resp = "Site requires SMS code:\\n[[request_otp: Portal SMS Code | portal.example.com]]"
+                        else:
+                            resp = "Verification succeeded — now logged in."
+                        print(json.dumps({{"event": "result", "result": {{"conversation_id": "conv-otp", "status": "SUCCESS", "response": resp, "num_turns": 1}}}}), flush=True)
+                    """,
+                )
+                ingress_port = _find_free_port()
+                bot, tg = _make_bot(
+                    td_p,
+                    {
+                        "AGY_BIN": fake_agy,
+                        "HA_EXTERNAL_URL": "https://example.com",
+                        "HA_ADDON_SLUG": "test_agy_bridge",
+                        "BWS_ACCESS_TOKEN": tok,
+                        "BWS_PROJECT_ID": "proj-1",
+                        "BWS_BIN": fake_bws,
+                        "CHROMIUM_CDP_URL": f"http://127.0.0.1:{cdp.port}",
+                        "VAULT_SOCKET_PATH": str(td_p / "vault_otp.sock"),
+                        "INGRESS_PORT": str(ingress_port),
+                        "STREAMING_MODE": "off",
+                    },
+                )
+                await bot.bootstrap()
+                try:
+                    # 1. Agent emits [[request_otp:...]] in private DM
+                    await bot.handle_message(
+                        {
+                            "message_id": 10,
+                            "chat": {"id": 100, "type": "private"},
+                            "from": {"id": 100, "first_name": "Alex"},
+                            "text": "login now",
+                        }
+                    )
+                    # Check /api/vault/status exposes cdp_tabs + pending kind=otp
+                    r, w = await asyncio.open_connection("127.0.0.1", ingress_port)
+                    w.write(
+                        f"GET /api/vault/status HTTP/1.1\r\nHost: 127.0.0.1:{ingress_port}\r\nConnection: close\r\n\r\n".encode()
+                    )
+                    await w.drain()
+                    status_body = json.loads((await r.read()).decode("utf-8").split("\r\n\r\n", 1)[1])
+                    w.close()
+                    await w.wait_closed()
+                    self.assertEqual(len(status_body["cdp_tabs"]), 1)
+                    self.assertEqual(status_body["cdp_tabs"][0]["origin"], "https://portal.example.com")
+                    self.assertEqual(len(status_body["pending"]), 1)
+                    self.assertEqual(status_body["pending"][0]["kind"], "otp")
+                    req_id = status_body["pending"][0]["request_id"]
+
+                    # 2. Owner blind-injects ephemeral OTP via POST /api/vault/inject-otp
+                    post_body = json.dumps(
+                        {
+                            "request_id": req_id,
+                            "tab_id": "tab-1",
+                            "code": canary_otp,
+                            "mode": "otp",
+                            "submit": True,
+                        }
+                    ).encode("utf-8")
+                    r, w = await asyncio.open_connection("127.0.0.1", ingress_port)
+                    w.write(
+                        (
+                            "POST /api/vault/inject-otp HTTP/1.1\r\n"
+                            f"Host: 127.0.0.1:{ingress_port}\r\n"
+                            "Content-Type: application/json\r\n"
+                            f"Content-Length: {len(post_body)}\r\n"
+                            "Sec-Fetch-Site: same-origin\r\n"
+                            "Connection: close\r\n\r\n"
+                        ).encode()
+                        + post_body
+                    )
+                    await w.drain()
+                    raw_http = (await r.read()).decode("utf-8")
+                    w.close()
+                    await w.wait_closed()
+                    self.assertIn("200 OK", raw_http)
+                    inject_json = json.loads(raw_http.split("\r\n\r\n", 1)[1])
+                    self.assertTrue(inject_json["ok"])
+                    self.assertEqual(inject_json["split_boxes"], 6)
+                    self.assertTrue(inject_json["submitted"])
+                    self.assertEqual(cdp.inserted_texts, ["6", "5", "4", "3", "2", "1"])
+
+                    # Wait briefly for auto-resume follow-up turn
+                    for _ in range(30):
+                        if prompts_file.exists() and len(prompts_file.read_text(encoding="utf-8").splitlines()) >= 2:
+                            break
+                        await asyncio.sleep(0.1)
+
+                    # Ephemeral code was NEVER saved to Bitwarden and NEVER leaked anywhere!
+                    self.assertEqual(await bot.bws_client.list_metadata(), [])
+                    self.assertEqual(bot.vault_broker.pending.list_active(), [])
+                    all_prompts = prompts_file.read_text(encoding="utf-8")
+                    self.assertIn("blindly injected the one-time verification code", all_prompts)
+                    for surf in (log_buf.getvalue(), json.dumps(tg.calls, default=str), all_prompts, "\n".join(cdp.eval_expressions)):
+                        self.assertNotIn(canary_otp, surf, "CANARY OTP LEAKED!")
+
+                    # 3. Anti-redirect guard: tab navigated to attacker origin -> rejected!
+                    cdp.inserted_texts.clear()
+                    cdp.live_url = "https://evil.example.net/steal"
+                    post_bad = json.dumps({"tab_id": "tab-1", "code": "999888", "mode": "otp"}).encode("utf-8")
+                    r, w = await asyncio.open_connection("127.0.0.1", ingress_port)
+                    w.write(
+                        (
+                            "POST /api/vault/inject-otp HTTP/1.1\r\n"
+                            f"Host: 127.0.0.1:{ingress_port}\r\n"
+                            "Content-Type: application/json\r\n"
+                            f"Content-Length: {len(post_bad)}\r\n"
+                            "Sec-Fetch-Site: same-origin\r\n"
+                            "Connection: close\r\n\r\n"
+                        ).encode()
+                        + post_bad
+                    )
+                    await w.drain()
+                    resp_bad = (await r.read()).decode("utf-8")
+                    w.close()
+                    await w.wait_closed()
+                    self.assertIn("400 Bad Request", resp_bad)
+                    self.assertEqual(cdp.inserted_texts, [])
+
+                    # 4. Group [[request_otp:...]] is ignored
+                    await bot.handle_message(
+                        {
+                            "message_id": 11,
+                            "chat": {"id": -9001, "type": "supergroup"},
+                            "from": {"id": 100, "first_name": "Alex"},
+                            "text": "@testbot login now",
+                        }
+                    )
+                    self.assertEqual(bot.vault_broker.pending.list_active(), [])
+                finally:
+                    await bot.shutdown()
+        finally:
+            await cdp.stop()
+            root_logger.removeHandler(log_handler)
+            root_logger.setLevel(old_level)
+
+    async def test_browser_handoff_directive_callbacks_and_browser_command(self) -> None:
+        """Verify [[request_browser_action:...]], Open Chromium URL derivation, bh:done/cancel callbacks, and /browser."""
+        cdp = _MockCdpServer(tab_url="https://portal.example.com/challenge")
+        await cdp.start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                td_p = Path(td)
+                prompts_file = td_p / "bh_prompts.jsonl"
+                fake_agy = _write_fake_agy_script(
+                    td_p,
+                    "fake_agy_bh.py",
+                    f"""
+                    import json, sys
+                    from pathlib import Path
+                    LOG = Path({str(prompts_file)!r})
+                    print(json.dumps({{"event": "init", "conversation_id": "conv-bh", "init": {{}}}}), flush=True)
+                    for line in sys.stdin:
+                        line = line.strip()
+                        if not line: continue
+                        content = json.loads(line)["message"]["content"]
+                        with LOG.open("a", encoding="utf-8") as fh:
+                            fh.write(json.dumps(content) + "\\n")
+                        if "open site" in content.lower():
+                            resp = "Captcha detected:\\n[[request_browser_action: Complete the slider puzzle | portal.example.com]]"
+                        else:
+                            resp = "Resumed after manual browser step!"
+                        print(json.dumps({{"event": "result", "result": {{"conversation_id": "conv-bh", "status": "SUCCESS", "response": resp, "num_turns": 1}}}}), flush=True)
+                    """,
+                )
+                bot, tg = _make_bot(
+                    td_p,
+                    {
+                        "AGY_BIN": fake_agy,
+                        "HA_EXTERNAL_URL": "https://example.com",
+                        "CHROMIUM_CDP_URL": f"http://127.0.0.1:{cdp.port}",
+                        "STREAMING_MODE": "off",
+                    },
+                )
+                # 1. Verify _chromium_ingress_url auto-derivation & overrides
+                bot.cdp_injector.cdp_url = "http://deadbeef-chromium:9222"
+                self.assertEqual(
+                    bot._chromium_ingress_url(),
+                    "https://example.com/app/deadbeef_chromium/ingress",
+                )
+                bot.chromium_addon_slug = "custom_chrome_slug"
+                self.assertEqual(
+                    bot._chromium_ingress_url(),
+                    "https://example.com/app/custom_chrome_slug/ingress",
+                )
+                bot.chromium_addon_slug = ""
+                bot.cdp_injector.cdp_url = f"http://127.0.0.1:{cdp.port}"
+                self.assertEqual(bot._chromium_ingress_url(), "https://example.com/config/apps")
+                bot.chromium_addon_slug = "deadbeef_chromium"
+
+                # 2. Agent emits [[request_browser_action:...]] in private DM
+                await bot.handle_message(
+                    {
+                        "message_id": 30,
+                        "chat": {"id": 100, "type": "private"},
+                        "from": {"id": 100, "first_name": "Alex"},
+                        "text": "open site",
+                    }
+                )
+                self.assertEqual(len(bot._pending_browser_handoffs), 1)
+                hid = next(iter(bot._pending_browser_handoffs))
+                bh_msgs = [
+                    c[1] for c in tg.calls
+                    if c[0] in ("sendMessage", "sendFormattedText") and "Manual Browser Step Needed" in str(c[1].get("text", ""))
+                ]
+                self.assertEqual(len(bh_msgs), 1)
+                kb_rows = bh_msgs[0]["reply_markup"]["inline_keyboard"]
+                self.assertEqual(kb_rows[0][0]["url"], "https://example.com/app/deadbeef_chromium/ingress")
+                self.assertEqual(kb_rows[1][0]["callback_data"], f"bh:done:{hid}")
+                self.assertEqual(kb_rows[1][1]["callback_data"], f"bh:cancel:{hid}")
+
+                # 3. Unauthorized user clicking bh:done is blocked and handoff stays pending
+                await bot.handle_callback_query(
+                    {
+                        "id": "cb-unauth",
+                        "from": {"id": 999, "first_name": "Eve"},
+                        "data": f"bh:done:{hid}",
+                        "message": {"message_id": 500, "chat": {"id": 100, "type": "private"}},
+                    }
+                )
+                self.assertIn(hid, bot._pending_browser_handoffs)
+
+                # 4. Owner clicks bh:done -> consumes handoff and resumes agy
+                await bot.handle_callback_query(
+                    {
+                        "id": "cb-done",
+                        "from": {"id": 100, "first_name": "Alex"},
+                        "data": f"bh:done:{hid}",
+                        "message": {"message_id": 500, "chat": {"id": 100, "type": "private"}},
+                    }
+                )
+                self.assertNotIn(hid, bot._pending_browser_handoffs)
+                for _ in range(30):
+                    if prompts_file.exists() and len(prompts_file.read_text(encoding="utf-8").splitlines()) >= 2:
+                        break
+                    await asyncio.sleep(0.1)
+                all_prompts = prompts_file.read_text(encoding="utf-8")
+                self.assertIn("Browser handoff completed", all_prompts)
+                self.assertIn("Complete the slider puzzle", all_prompts)
+
+                # 5. bh:cancel removes handoff without triggering another agy turn
+                before_lines = len(prompts_file.read_text(encoding="utf-8").splitlines())
+                bot._pending_browser_handoffs["hid-cancel"] = {
+                    "chat_id": 100,
+                    "thread_id": 0,
+                    "reason": "Solve puzzle",
+                    "domain": "portal.example.com",
+                    "created_at": 1e12,
+                    "expires_at": 1e13,
+                }
+                await bot.handle_callback_query(
+                    {
+                        "id": "cb-cancel",
+                        "from": {"id": 100, "first_name": "Alex"},
+                        "data": "bh:cancel:hid-cancel",
+                        "message": {"message_id": 501, "chat": {"id": 100, "type": "private"}},
+                    }
+                )
+                self.assertNotIn("hid-cancel", bot._pending_browser_handoffs)
+                await asyncio.sleep(0.15)
+                self.assertEqual(len(prompts_file.read_text(encoding="utf-8").splitlines()), before_lines)
+
+                # 6. /browser command lists open tab origins + Open Chromium button in DM, blocked in group
+                tg.calls.clear()
+                await bot.handle_message(
+                    {
+                        "message_id": 31,
+                        "chat": {"id": 100, "type": "private"},
+                        "from": {"id": 100, "first_name": "Alex"},
+                        "text": "/browser",
+                    }
+                )
+                dm_browser = [c[1] for c in tg.calls if c[0] in ("sendMessage", "sendFormattedText")]
+                self.assertTrue(any("https://portal.example.com" in str(m.get("text", "")) for m in dm_browser))
+                self.assertTrue(
+                    any(
+                        "https://example.com/app/deadbeef_chromium/ingress" in json.dumps(m.get("reply_markup") or {})
+                        for m in dm_browser
+                    )
+                )
+
+                tg.calls.clear()
+                await bot.handle_message(
+                    {
+                        "message_id": 32,
+                        "chat": {"id": -9001, "type": "supergroup"},
+                        "from": {"id": 100, "first_name": "Alex"},
+                        "text": "/browser",
+                    }
+                )
+                grp_browser = [c[1] for c in tg.calls if c[0] in ("sendMessage", "sendFormattedText")]
+                self.assertTrue(any("restricted to private DMs" in str(m.get("text", "")) for m in grp_browser))
+
+                await bot.shutdown()
+        finally:
+            await cdp.stop()
 
 
 if __name__ == "__main__":

@@ -68,12 +68,15 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("list", help="List available Bitwarden secret keys and allowed domains (no values)")
 
     p_fill = sub.add_parser("fill", help="Blind-fill a Bitwarden login into the matching Chromium tab")
-    p_fill.add_argument("--secret", required=True, help="Bitwarden secret key (e.g. login/sp-group) or UUID")
+    p_fill.add_argument("--secret", required=True, help="Bitwarden secret key (e.g. login/utility-portal) or UUID")
     p_fill.add_argument("--user-selector", default="", help="Optional CSS selector for username/email input")
     p_fill.add_argument("--pass-selector", default="", help="Optional CSS selector for password input")
-    p_fill.add_argument("--totp-selector", default="", help="Optional CSS selector for TOTP/2FA input")
+    p_fill.add_argument("--totp-selector", default="", help="Optional CSS selector for TOTP/2FA input (or split-box container)")
+    p_fill.add_argument("--pin-selector", default="", help="Optional CSS selector for static PIN input (or split-box container)")
     p_fill.add_argument("--totp", action="store_true", help="Also fill live 6-digit TOTP code")
     p_fill.add_argument("--totp-only", action="store_true", help="Fill only the TOTP code (skip username/password)")
+    p_fill.add_argument("--pin", action="store_true", help="Also fill saved static PIN")
+    p_fill.add_argument("--pin-only", action="store_true", help="Fill only the saved static PIN (skip username/password)")
     p_fill.add_argument("--password-only", action="store_true", help="Fill only the password (skip username)")
     p_fill.add_argument("--submit", action="store_true", help="Click submit button or press Enter after filling")
     p_fill.add_argument("--tab-id", default="", help="Optional specific Chromium CDP tab ID")
@@ -82,18 +85,21 @@ def main(argv: list[str] | None = None) -> int:
     if ns.cmd == "list":
         req: dict[str, Any] = {"action": "list"}
     else:
-        fill_user = not (ns.totp_only or ns.password_only)
-        fill_pass = not ns.totp_only
+        fill_user = not (ns.totp_only or ns.pin_only or ns.password_only)
+        fill_pass = not (ns.totp_only or ns.pin_only)
         fill_totp = bool(ns.totp or ns.totp_only)
+        fill_pin = bool(ns.pin or ns.pin_only)
         req = {
             "action": "fill",
             "secret": ns.secret,
             "user_selector": ns.user_selector or None,
             "pass_selector": ns.pass_selector or None,
             "totp_selector": ns.totp_selector or None,
+            "pin_selector": ns.pin_selector or None,
             "fill_username": fill_user,
             "fill_password": fill_pass,
             "fill_totp": fill_totp,
+            "fill_pin": fill_pin,
             "submit": bool(ns.submit),
             "tab_id": ns.tab_id or None,
         }

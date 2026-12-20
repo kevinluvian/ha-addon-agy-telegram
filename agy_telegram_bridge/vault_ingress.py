@@ -24,9 +24,9 @@ import urllib.parse
 from typing import Any
 
 try:
-    from .vault_broker import BwsError, VaultBroker
+    from .vault_broker import BwsError, CdpError, VaultBroker
 except ImportError:
-    from vault_broker import BwsError, VaultBroker  # type: ignore[no-redef]
+    from vault_broker import BwsError, CdpError, VaultBroker  # type: ignore[no-redef]
 
 log = logging.getLogger("agy-telegram-bridge.ingress")
 
@@ -118,12 +118,17 @@ VAULT_UI_HTML = """<!doctype html>
     .pending-meta { font-size: 13px; }
     .pending-sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
     label { display: block; font-size: 12px; font-weight: 600; color: var(--muted); margin: 10px 0 4px; }
-    input[type="text"], input[type="password"] {
+    input[type="text"], input[type="password"], select {
       width: 100%; padding: 10px 11px; border-radius: 8px;
       border: 1px solid var(--border); background: var(--bg); color: var(--text);
       font-size: 14px; outline: none;
     }
-    input:focus { border-color: var(--accent); }
+    input:focus, select:focus { border-color: var(--accent); }
+    .check-row {
+      display: flex; align-items: center; gap: 8px; margin-top: 10px;
+      font-size: 13px; color: var(--muted); cursor: pointer;
+    }
+    .check-row input[type="checkbox"] { width: auto; accent-color: var(--accent); }
     .pw-row { display: flex; gap: 6px; }
     .pw-row input { flex: 1 1 auto; }
     .btn {
@@ -192,6 +197,48 @@ VAULT_UI_HTML = """<!doctype html>
             <div id="pending-list"></div>
           </div>
 
+          <div id="otp-card" class="card" style="display:none;">
+            <h2 id="otp-title">⚡ One-Time Code / PIN (Blind Inject)</h2>
+            <form id="otp-form" autocomplete="off">
+              <input type="hidden" id="otp-req-id" value="" />
+              <input type="hidden" id="otp-domains" value="" />
+              <label for="otp-tab">Target Chromium Tab</label>
+              <select id="otp-tab"></select>
+              <div id="otp-pin-hint" class="hint">
+                Injects straight into Chromium (supports single-box and 4–8 split-box OTP/PIN forms) — never saved to Bitwarden, Telegram, or logs.
+              </div>
+
+              <label for="otp-mode">Input Type</label>
+              <select id="otp-mode">
+                <option value="otp">SMS / Email / App One-Time Code (OTP)</option>
+                <option value="pin">One-Time / Temporary PIN</option>
+              </select>
+
+              <label for="otp-code">Code / PIN</label>
+              <div class="pw-row">
+                <input id="otp-code" type="password" inputmode="numeric" placeholder="Enter 4–8 digit code" autocomplete="one-time-code" autocorrect="off" autocapitalize="off" spellcheck="false" required />
+                <button id="btn-toggle-otp" class="btn" type="button">Show</button>
+              </div>
+
+              <label class="check-row">
+                <input id="otp-submit" type="checkbox" checked />
+                <span>Auto-submit / click Verify after filling</span>
+              </label>
+
+              <details>
+                <summary>Optional: Custom CSS Selector</summary>
+                <label for="otp-selector">Input or Split-Box Container Selector</label>
+                <input id="otp-selector" type="text" placeholder="e.g. input[name='otp'] or .otp-group" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" />
+              </details>
+
+              <div class="actions">
+                <button id="btn-otp-send" class="btn btn-primary" type="submit">⚡ Inject into Chromium</button>
+                <button id="btn-otp-clear" class="btn" type="button">Clear</button>
+              </div>
+              <div id="otp-msg" class="msg"></div>
+            </form>
+          </div>
+
           <div class="card">
             <h2 id="form-title">Save Login to Bitwarden</h2>
             <form id="vault-form" autocomplete="off">
@@ -219,9 +266,11 @@ VAULT_UI_HTML = """<!doctype html>
               </div>
 
               <details>
-                <summary>Optional: 2FA / TOTP Secret</summary>
+                <summary>Optional: 2FA / TOTP Secret &amp; Static PIN</summary>
                 <label for="f-totp">TOTP Secret (Base32 or otpauth:// URI)</label>
                 <input id="f-totp" type="password" placeholder="JBSWY3DPEHPK3PXP" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" />
+                <label for="f-pin">Static Account / Wallet PIN (optional)</label>
+                <input id="f-pin" type="password" inputmode="numeric" placeholder="e.g. 6-digit static PIN" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" />
               </details>
 
               <div class="actions">
@@ -276,10 +325,24 @@ VAULT_UI_HTML = """<!doctype html>
       const fUser = document.getElementById("f-user");
       const fPass = document.getElementById("f-pass");
       const fTotp = document.getElementById("f-totp");
+      const fPin = document.getElementById("f-pin");
       const formMsg = document.getElementById("form-msg");
       const formTitle = document.getElementById("form-title");
       const btnSave = document.getElementById("btn-save");
       let keyEditedManually = false;
+
+      const otpCard = document.getElementById("otp-card");
+      const otpTitle = document.getElementById("otp-title");
+      const otpReqId = document.getElementById("otp-req-id");
+      const otpDomains = document.getElementById("otp-domains");
+      const otpTab = document.getElementById("otp-tab");
+      const otpMode = document.getElementById("otp-mode");
+      const otpCode = document.getElementById("otp-code");
+      const otpSubmit = document.getElementById("otp-submit");
+      const otpSelector = document.getElementById("otp-selector");
+      const otpMsg = document.getElementById("otp-msg");
+      const btnOtpSend = document.getElementById("btn-otp-send");
+      let latestCdpTabs = [];
 
       function slugify(s) {
         return "login/" + (s || "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
@@ -298,6 +361,12 @@ VAULT_UI_HTML = """<!doctype html>
         e.target.textContent = hidden ? "Hide" : "Show";
       });
 
+      document.getElementById("btn-toggle-otp").addEventListener("click", (e) => {
+        const hidden = otpCode.type === "password";
+        otpCode.type = hidden ? "text" : "password";
+        e.target.textContent = hidden ? "Hide" : "Show";
+      });
+
       document.getElementById("btn-gen-pw").addEventListener("click", () => {
         const chars = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%^&*-_=+";
         const arr = new Uint32Array(24);
@@ -312,6 +381,11 @@ VAULT_UI_HTML = """<!doctype html>
         formMsg.textContent = text;
       }
 
+      function showOtpMsg(kind, text) {
+        otpMsg.className = "msg " + kind;
+        otpMsg.textContent = text;
+      }
+
       function clearForm() {
         fReqId.value = "";
         fLabel.value = "";
@@ -320,6 +394,7 @@ VAULT_UI_HTML = """<!doctype html>
         fUser.value = "";
         fPass.value = "";
         fTotp.value = "";
+        fPin.value = "";
         fPass.type = "password";
         document.getElementById("btn-toggle-pw").textContent = "Show";
         keyEditedManually = false;
@@ -330,7 +405,45 @@ VAULT_UI_HTML = """<!doctype html>
         formMsg.className = "msg";
       });
 
+      function clearOtpForm() {
+        otpReqId.value = "";
+        otpDomains.value = "";
+        otpCode.value = "";
+        otpSelector.value = "";
+        otpCode.type = "password";
+        document.getElementById("btn-toggle-otp").textContent = "Show";
+        otpTitle.textContent = "⚡ One-Time Code / PIN (Blind Inject)";
+      }
+      document.getElementById("btn-otp-clear").addEventListener("click", () => {
+        clearOtpForm();
+        otpMsg.className = "msg";
+      });
+
+      function selectMatchingTabForDomains(domains) {
+        if (!Array.isArray(domains) || domains.length === 0) return;
+        for (const t of latestCdpTabs) {
+          const orig = String(t.origin || "").toLowerCase();
+          for (const d of domains) {
+            const dl = String(d || "").toLowerCase();
+            if (dl && orig.includes(dl)) {
+              otpTab.value = t.id;
+              return;
+            }
+          }
+        }
+      }
+
       function loadPendingIntoForm(req) {
+        if (req.kind === "otp") {
+          otpCard.style.display = "block";
+          otpReqId.value = req.request_id || "";
+          otpDomains.value = (req.domains || []).join(", ");
+          otpTitle.textContent = "⚡ Fulfill Code Request: " + (req.label || "One-Time Code");
+          selectMatchingTabForDomains(req.domains || []);
+          otpCard.scrollIntoView({ behavior: "smooth", block: "nearest" });
+          otpCode.focus();
+          return;
+        }
         fReqId.value = req.request_id || "";
         fLabel.value = req.label || "";
         fKey.value = req.key || (req.label ? slugify(req.label) : "");
@@ -377,6 +490,29 @@ VAULT_UI_HTML = """<!doctype html>
           document.getElementById("txt-cdp").textContent = cdpOk ? "Chromium CDP Ready" : "Chromium CDP Not Configured";
           btnSave.disabled = !bwsOk;
 
+          // Populate Chromium CDP tabs for one-time blind OTP/PIN injection
+          latestCdpTabs = Array.isArray(data.cdp_tabs) ? data.cdp_tabs : [];
+          otpCard.style.display = cdpOk ? "block" : "none";
+          const prevTab = otpTab.value;
+          otpTab.innerHTML = "";
+          if (latestCdpTabs.length === 0) {
+            const opt = document.createElement("option");
+            opt.value = "";
+            opt.textContent = data.cdp_tabs_error ? ("Chromium unavailable: " + data.cdp_tabs_error) : "No open HTTP/HTTPS tabs in Chromium";
+            otpTab.appendChild(opt);
+          } else {
+            latestCdpTabs.forEach((t) => {
+              const opt = document.createElement("option");
+              opt.value = t.id;
+              opt.textContent = t.origin + (t.title && t.title !== t.origin ? " — " + t.title : "");
+              otpTab.appendChild(opt);
+            });
+            if (prevTab && latestCdpTabs.some((t) => t.id === prevTab)) {
+              otpTab.value = prevTab;
+            }
+          }
+          btnOtpSend.disabled = !cdpOk || latestCdpTabs.length === 0;
+
           const pending = Array.isArray(data.pending) ? data.pending : [];
           badge.textContent = String(pending.length);
           badge.classList.toggle("show", pending.length > 0);
@@ -389,10 +525,13 @@ VAULT_UI_HTML = """<!doctype html>
               const row = document.createElement("div");
               row.className = "pending-item";
               const mins = Math.max(1, Math.ceil((req.expires_in_sec || 60) / 60));
+              const kindTag = req.kind === "otp" ? '<span class="pill">OTP</span> ' : "";
+              const subTxt = req.kind === "otp"
+                ? ((req.domains && req.domains.length ? req.domains.join(", ") : "active Chromium tab") + " · one-time code")
+                : ((req.key || "(choose key)") + (req.domains && req.domains.length ? " · " + req.domains.join(", ") : ""));
               row.innerHTML =
-                '<div class="pending-meta"><strong>' + esc(req.label) + '</strong>' +
-                '<div class="pending-sub">' + esc(req.key || "(choose key)") +
-                (req.domains && req.domains.length ? " · " + esc(req.domains.join(", ")) : "") +
+                '<div class="pending-meta">' + kindTag + '<strong>' + esc(req.label) + '</strong>' +
+                '<div class="pending-sub">' + esc(subTxt) +
                 " · expires in ~" + mins + "m</div></div>";
               const btns = document.createElement("div");
               btns.style.display = "flex";
@@ -400,7 +539,7 @@ VAULT_UI_HTML = """<!doctype html>
               const fillBtn = document.createElement("button");
               fillBtn.type = "button";
               fillBtn.className = "btn btn-sm btn-primary";
-              fillBtn.textContent = "Fill";
+              fillBtn.textContent = req.kind === "otp" ? "Enter Code" : "Fill";
               fillBtn.onclick = () => loadPendingIntoForm(req);
               const disBtn = document.createElement("button");
               disBtn.type = "button";
@@ -420,7 +559,7 @@ VAULT_UI_HTML = """<!doctype html>
               row.appendChild(btns);
               pList.appendChild(row);
             });
-            if (initial && !fReqId.value) {
+            if (initial && !fReqId.value && !otpReqId.value) {
               loadPendingIntoForm(pending[0]);
             }
           } else {
@@ -442,7 +581,9 @@ VAULT_UI_HTML = """<!doctype html>
               row.className = "secret-row";
               const info = document.createElement("div");
               info.innerHTML =
-                '<div class="secret-key">' + esc(it.key) + (it.has_totp ? ' <span class="pill">2FA</span>' : '') + '</div>' +
+                '<div class="secret-key">' + esc(it.key) +
+                (it.has_totp ? ' <span class="pill">2FA</span>' : '') +
+                (it.has_pin ? ' <span class="pill">PIN</span>' : '') + '</div>' +
                 '<div class="secret-doms">' + esc(it.label) + (it.domains && it.domains.length ? " · " + esc(it.domains.join(", ")) : " · (no domains pinned)") + '</div>';
               const acts = document.createElement("div");
               acts.style.display = "flex";
@@ -485,9 +626,9 @@ VAULT_UI_HTML = """<!doctype html>
           }
 
           if (initial) {
-            // Auto-open Vault tab when a pending request exists or Bitwarden is configured;
+            // Auto-open Vault tab when a pending request exists or Bitwarden/CDP is configured;
             // keep CLI Terminal 1 tap away at all times.
-            selectTab(pending.length > 0 || bwsOk ? "vault" : "term");
+            selectTab(pending.length > 0 || bwsOk || cdpOk ? "vault" : "term");
           }
         } catch (err) {
           if (initial) selectTab("vault");
@@ -496,6 +637,44 @@ VAULT_UI_HTML = """<!doctype html>
       }
 
       document.getElementById("btn-refresh").addEventListener("click", () => refreshStatus(false));
+
+      document.getElementById("otp-form").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        btnOtpSend.disabled = true;
+        showOtpMsg("ok", "Injecting code straight into Chromium…");
+        const payload = {
+          request_id: otpReqId.value.trim(),
+          tab_id: otpTab.value.trim(),
+          domains: otpDomains.value.trim(),
+          mode: otpMode.value,
+          code: otpCode.value.trim(),
+          selector: otpSelector.value.trim(),
+          submit: Boolean(otpSubmit.checked),
+        };
+        try {
+          const resp = await fetch("./api/vault/inject-otp", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+            credentials: "same-origin",
+          });
+          payload.code = "";
+          const data = await resp.json();
+          if (resp.ok && data.ok) {
+            clearOtpForm();
+            const boxes = data.split_boxes ? (" across " + data.split_boxes + " boxes") : "";
+            showOtpMsg("ok", "Injected code into " + (data.origin || "Chromium") + boxes + (data.submitted ? " and submitted." : "."));
+            await refreshStatus(false);
+          } else {
+            showOtpMsg("err", data.error || "Code injection failed.");
+          }
+        } catch (err) {
+          showOtpMsg("err", "Network error while injecting code: " + err);
+        } finally {
+          payload.code = "";
+          btnOtpSend.disabled = latestCdpTabs.length === 0;
+        }
+      });
 
       document.getElementById("vault-form").addEventListener("submit", async (e) => {
         e.preventDefault();
@@ -509,6 +688,7 @@ VAULT_UI_HTML = """<!doctype html>
           username: fUser.value.trim(),
           password: fPass.value,
           totp_secret: fTotp.value.trim(),
+          pin: fPin.value.trim(),
         };
         try {
           const resp = await fetch("./api/vault/save", {
@@ -517,9 +697,10 @@ VAULT_UI_HTML = """<!doctype html>
             body: JSON.stringify(payload),
             credentials: "same-origin",
           });
-          // Wipe password from JS memory immediately
+          // Wipe sensitive fields from JS memory immediately
           payload.password = "";
           payload.totp_secret = "";
+          payload.pin = "";
           const data = await resp.json();
           if (resp.ok && data.ok) {
             clearForm();
@@ -533,6 +714,7 @@ VAULT_UI_HTML = """<!doctype html>
         } finally {
           payload.password = "";
           payload.totp_secret = "";
+          payload.pin = "";
           btnSave.disabled = false;
         }
       });
@@ -773,6 +955,13 @@ class VaultIngressServer:
                     secrets_meta = await self.broker.bws.list_metadata()
                 except Exception as exc:
                     list_err = str(exc)
+            cdp_tabs: list[dict[str, str]] = []
+            cdp_tabs_err = ""
+            if self.broker.cdp.configured:
+                try:
+                    cdp_tabs = await self.broker.cdp.list_open_tabs()
+                except Exception as exc:
+                    cdp_tabs_err = str(exc)
             await self._send_json(
                 writer,
                 200,
@@ -780,6 +969,8 @@ class VaultIngressServer:
                     "ok": True,
                     "configured": self.broker.bws.configured,
                     "cdp_configured": self.broker.cdp.configured,
+                    "cdp_tabs": cdp_tabs,
+                    "cdp_tabs_error": cdp_tabs_err,
                     "project_id": self.broker.bws.project_id,
                     "project_match": diag.get("project_match"),
                     "projects": diag.get("projects", []),
@@ -806,6 +997,7 @@ class VaultIngressServer:
                     username=str(payload.get("username") or ""),
                     password=str(payload.get("password") or ""),
                     totp_secret=str(payload.get("totp_secret") or ""),
+                    pin=str(payload.get("pin") or ""),
                     request_id=str(payload.get("request_id") or ""),
                 )
                 await self._send_json(writer, 200, {"ok": True, **meta})
@@ -816,6 +1008,31 @@ class VaultIngressServer:
             finally:
                 # Immediately scrub sensitive keys from parsed dict in RAM
                 payload.clear()
+            return
+
+        if path == "/api/vault/inject-otp" and method == "POST":
+            payload_otp: dict[str, Any] = {}
+            try:
+                parsed = json.loads(body.decode("utf-8"))
+                if not isinstance(parsed, dict):
+                    raise ValueError("JSON object required.")
+                payload_otp = parsed
+                res = await self.broker.inject_otp_from_ui(
+                    code=str(payload_otp.get("code") or ""),
+                    tab_id=str(payload_otp.get("tab_id") or ""),
+                    domains=payload_otp.get("domains") or "",
+                    selector=str(payload_otp.get("selector") or ""),
+                    mode=str(payload_otp.get("mode") or "otp"),
+                    submit=bool(payload_otp.get("submit", True)),
+                    request_id=str(payload_otp.get("request_id") or ""),
+                )
+                await self._send_json(writer, 200, res)
+            except (ValueError, CdpError) as exc:
+                await self._send_json(writer, 400, {"ok": False, "error": str(exc)})
+            except Exception:
+                await self._send_json(writer, 500, {"ok": False, "error": "Failed injecting code into Chromium."})
+            finally:
+                payload_otp.clear()
             return
 
         if path == "/api/vault/delete" and method == "POST":

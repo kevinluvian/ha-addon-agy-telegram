@@ -223,6 +223,7 @@ def _parse_secret_note(note: str | None, fallback_key: str) -> dict[str, Any]:
     label = fallback_key.removeprefix("login/")
     domains: list[str] = []
     has_totp = False
+    has_pin = False
     if note:
         try:
             obj = json.loads(note)
@@ -231,9 +232,10 @@ def _parse_secret_note(note: str | None, fallback_key: str) -> dict[str, Any]:
                     label = obj["label"].strip()
                 domains = normalize_domains(obj.get("domains"))
                 has_totp = bool(obj.get("has_totp", False))
+                has_pin = bool(obj.get("has_pin", False))
         except Exception:
             pass
-    return {"label": label, "domains": domains, "has_totp": has_totp}
+    return {"label": label, "domains": domains, "has_totp": has_totp, "has_pin": has_pin}
 
 
 def _metadata_only_record(raw_item: dict[str, Any]) -> dict[str, Any]:
@@ -241,13 +243,17 @@ def _metadata_only_record(raw_item: dict[str, Any]) -> dict[str, Any]:
     key = str(raw_item.get("key") or "")
     meta = _parse_secret_note(raw_item.get("note"), key)
     has_totp = meta["has_totp"]
-    # Also detect totp_secret presence without ever copying its value
+    has_pin = meta["has_pin"]
+    # Also detect totp_secret / pin presence without ever copying their values
     raw_val = raw_item.get("value")
     if isinstance(raw_val, str) and raw_val.startswith("{"):
         try:
             parsed_val = json.loads(raw_val)
-            if isinstance(parsed_val, dict) and str(parsed_val.get("totp_secret") or "").strip():
-                has_totp = True
+            if isinstance(parsed_val, dict):
+                if str(parsed_val.get("totp_secret") or "").strip():
+                    has_totp = True
+                if str(parsed_val.get("pin") or "").strip():
+                    has_pin = True
         except Exception:
             pass
     return {
@@ -256,6 +262,7 @@ def _metadata_only_record(raw_item: dict[str, Any]) -> dict[str, Any]:
         "label": meta["label"],
         "domains": meta["domains"],
         "has_totp": has_totp,
+        "has_pin": has_pin,
         "updated_at": str(raw_item.get("revisionDate") or raw_item.get("creationDate") or ""),
     }
 
@@ -530,6 +537,7 @@ class BwsClient:
         username: str,
         password: str,
         totp_secret: str = "",
+        pin: str = "",
     ) -> dict[str, Any]:
         """Create or update a login secret in Bitwarden Secrets Manager. Never logs secrets."""
         if not self.configured:
@@ -548,6 +556,9 @@ class BwsClient:
         if clean_totp:
             # Validate TOTP secret upfront before writing
             generate_totp(clean_totp)
+        clean_pin = (pin or "").strip()
+        if clean_pin and len(clean_pin) > 32:
+            raise ValueError("PIN must be at most 32 characters.")
 
         secret_payload: dict[str, str] = {
             "username": clean_user,
@@ -555,19 +566,22 @@ class BwsClient:
         }
         if clean_totp:
             secret_payload["totp_secret"] = clean_totp
+        if clean_pin:
+            secret_payload["pin"] = clean_pin
 
         note_json = json.dumps(
             {
                 "label": clean_label,
                 "domains": norm_domains,
                 "has_totp": bool(clean_totp),
+                "has_pin": bool(clean_pin),
                 "source": "ha-vault-ui",
             },
             ensure_ascii=False,
             separators=(",", ":"),
         )
         value_json = json.dumps(secret_payload, ensure_ascii=False, separators=(",", ":"))
-        scrub = [password, clean_totp, value_json]
+        scrub = [password, clean_totp, clean_pin, value_json]
 
         try:
             async with self._lock:
@@ -622,11 +636,12 @@ class BwsClient:
             meta = _metadata_only_record(saved if isinstance(saved, dict) else {"id": match_id or "", "key": norm_key, "note": note_json})
             meta["updated"] = updated
             log.info(
-                "[vault] %s Bitwarden secret key=%s domains=%s has_totp=%s",
+                "[vault] %s Bitwarden secret key=%s domains=%s has_totp=%s has_pin=%s",
                 "updated" if updated else "created",
                 meta["key"],
                 meta["domains"],
                 meta["has_totp"],
+                meta["has_pin"],
             )
             return meta
         finally:
@@ -686,6 +701,7 @@ class BwsClient:
             "username": str(parsed.get("username") or ""),
             "password": str(parsed.get("password") or ""),
             "totp_secret": str(parsed.get("totp_secret") or ""),
+            "pin": str(parsed.get("pin") or ""),
         }
         return (meta, payload)
 
@@ -712,7 +728,7 @@ class BwsClient:
 
 
 # ---------------------------------------------------------------------------
-# Pending Credential Requests (in-memory only, auto-expiring)
+# Pending Credential & One-Time Code Requests (in-memory only, auto-expiring)
 # ---------------------------------------------------------------------------
 
 
@@ -723,6 +739,7 @@ class PendingCredentialRequest:
     label: str
     domains: list[str]
     chat_id: int
+    kind: str = "login"  # "login" | "otp"
     thread_id: int | None = None
     prompt_msg_id: int | None = None
     notify_agent: bool = False
@@ -733,6 +750,7 @@ class PendingCredentialRequest:
         remaining = max(0, int(self.expires_at - time.time()))
         return {
             "request_id": self.request_id,
+            "kind": self.kind,
             "key": self.key,
             "label": self.label,
             "domains": list(self.domains),
@@ -742,7 +760,7 @@ class PendingCredentialRequest:
 
 
 class PendingRequestStore:
-    """In-memory queue of active credential requests created by /vault or agy directives."""
+    """In-memory queue of active credential/OTP requests created by /vault or agy directives."""
 
     def __init__(self, ttl_sec: int = DEFAULT_REQUEST_TTL_SEC) -> None:
         self.ttl_sec = max(60, int(ttl_sec))
@@ -761,13 +779,15 @@ class PendingRequestStore:
         label: str = "",
         domains: list[str] | None = None,
         chat_id: int,
+        kind: str = "login",
         thread_id: int | None = None,
         prompt_msg_id: int | None = None,
         notify_agent: bool = False,
     ) -> PendingCredentialRequest:
         self._sweep()
+        norm_kind = "otp" if str(kind).strip().lower() == "otp" else "login"
         norm_key = ""
-        if key.strip():
+        if norm_kind == "login" and key.strip():
             try:
                 norm_key = normalize_secret_key(key)
             except ValueError:
@@ -775,12 +795,14 @@ class PendingRequestStore:
         norm_doms = normalize_domains(domains)
         req_id = secrets.token_urlsafe(16)
         now = time.time()
+        default_lbl = "One-Time Code" if norm_kind == "otp" else (norm_key.removeprefix("login/") or "New Login")
         req = PendingCredentialRequest(
             request_id=req_id,
             key=norm_key,
-            label=(label or norm_key.removeprefix("login/") or "New Login").strip()[:120],
+            label=(label or default_lbl).strip()[:120],
             domains=norm_doms,
             chat_id=chat_id,
+            kind=norm_kind,
             thread_id=thread_id,
             prompt_msg_id=prompt_msg_id,
             notify_agent=notify_agent,
@@ -794,6 +816,10 @@ class PendingRequestStore:
         req = self._items.get(request_id)
         if req is not None:
             req.prompt_msg_id = msg_id
+
+    def get(self, request_id: str) -> PendingCredentialRequest | None:
+        self._sweep()
+        return self._items.get(request_id)
 
     def list_active(self) -> list[dict[str, Any]]:
         self._sweep()
@@ -955,17 +981,74 @@ _JS_FOCUS_FIELD = """
     const r = el.getBoundingClientRect();
     return r.width > 0 && r.height > 0;
   }
-  function pickElement() {
+  const CODE_TYPES = ['text', 'tel', 'number', 'password', ''];
+  function isCodeInput(el) {
+    if (!el || (el.tagName || '').toLowerCase() !== 'input') return false;
+    return CODE_TYPES.includes((el.type || 'text').toLowerCase());
+  }
+  function findSplitBoxes(inputs) {
+    const eligible = inputs.filter(i => {
+      if (!isCodeInput(i)) return false;
+      const ac = (i.getAttribute('autocomplete') || '').toLowerCase();
+      if (ac.includes('username') || ac.includes('email') || ac.includes('current-password')) return false;
+      return true;
+    });
+    // Pass 1: explicit single-char inputs (maxlength=1 or size=1) grouped by close ancestor
+    const oneChar = eligible.filter(i => i.maxLength === 1 || Number(i.getAttribute('size') || 0) === 1);
+    function groupByAncestor(list) {
+      for (let depth = 1; depth <= 3; depth++) {
+        const groups = new Map();
+        for (const el of list) {
+          let anc = el;
+          for (let d = 0; d < depth && anc && anc.parentElement; d++) anc = anc.parentElement;
+          if (!anc) continue;
+          if (!groups.has(anc)) groups.set(anc, []);
+          groups.get(anc).push(el);
+        }
+        for (const grp of groups.values()) {
+          if (grp.length >= 4 && grp.length <= 8) return grp;
+        }
+      }
+      return null;
+    }
+    const g1 = groupByAncestor(oneChar);
+    if (g1) return g1;
+    // Pass 2: narrow side-by-side boxes (e.g. React OTP grids without maxlength=1)
+    const small = eligible.filter(i => {
+      const r = i.getBoundingClientRect();
+      return r.width >= 16 && r.width <= 88 && r.height >= 18 && r.height <= 88;
+    });
+    const g2 = groupByAncestor(small);
+    if (g2) return g2;
+    return null;
+  }
+  function pickTargets() {
     if (sel) {
-      const el = document.querySelector(sel);
-      if (!el) return { ok: false, error: 'Selector not found: ' + sel };
-      return { ok: true, el: el };
+      const matched = Array.from(document.querySelectorAll(sel));
+      if (matched.length === 0) return { ok: false, error: 'Selector not found: ' + sel };
+      if (matched.length === 1) {
+        const el = matched[0];
+        if ((el.tagName || '').toLowerCase() !== 'input') {
+          const inner = Array.from(el.querySelectorAll('input')).filter(isVisible);
+          if ((mode === 'totp' || mode === 'otp' || mode === 'pin') && inner.length >= 4 && inner.length <= 8) {
+            return { ok: true, els: inner };
+          }
+          if (inner.length === 1) return { ok: true, els: [inner[0]] };
+          return { ok: false, error: 'Selector did not match a visible <input>: ' + sel };
+        }
+        return { ok: true, els: [el] };
+      }
+      if ((mode === 'totp' || mode === 'otp' || mode === 'pin') && matched.length >= 4 && matched.length <= 8) {
+        const vis = matched.filter(isVisible);
+        if (vis.length >= 4) return { ok: true, els: vis };
+      }
+      return { ok: true, els: [matched[0]] };
     }
     const inputs = Array.from(document.querySelectorAll('input')).filter(isVisible);
     if (mode === 'password') {
       const pw = inputs.find(i => (i.type || '').toLowerCase() === 'password');
       if (!pw) return { ok: false, error: 'No visible password input found on page.' };
-      return { ok: true, el: pw };
+      return { ok: true, els: [pw] };
     }
     if (mode === 'username') {
       const pw = inputs.find(i => (i.type || '').toLowerCase() === 'password');
@@ -986,59 +1069,129 @@ _JS_FOCUS_FIELD = """
       };
       if (nonPw.length === 0) return { ok: false, error: 'No visible username/email input found.' };
       nonPw.sort((a, b) => score(b) - score(a));
-      return { ok: true, el: nonPw[0] };
+      return { ok: true, els: [nonPw[0]] };
     }
-    if (mode === 'totp') {
-      const cand = inputs.find(i => {
+    if (mode === 'totp' || mode === 'otp') {
+      const oneBox = inputs.find(i => {
+        if (!isCodeInput(i) || i.maxLength === 1) return false;
         const ac = (i.getAttribute('autocomplete') || '').toLowerCase();
-        const meta = ((i.name || '') + ' ' + (i.id || '') + ' ' + (i.placeholder || '')).toLowerCase();
-        return ac === 'one-time-code' || /totp|otp|2fa|mfa|code|token/.test(meta);
+        return ac === 'one-time-code';
       });
-      if (!cand) return { ok: false, error: 'No visible TOTP/OTP input found.' };
-      return { ok: true, el: cand };
+      if (oneBox) return { ok: true, els: [oneBox] };
+      const split = findSplitBoxes(inputs);
+      if (split) return { ok: true, els: split };
+      const cand = inputs.find(i => {
+        if (!isCodeInput(i) || i.maxLength === 1) return false;
+        const meta = ((i.name || '') + ' ' + (i.id || '') + ' ' + (i.placeholder || '') + ' ' + (i.getAttribute('aria-label') || '')).toLowerCase();
+        return /totp|otp|2fa|mfa|verify|verification|code|token|sms|passcode/.test(meta);
+      });
+      if (cand) return { ok: true, els: [cand] };
+      const singleCode = inputs.filter(isCodeInput);
+      if (singleCode.length === 1) return { ok: true, els: [singleCode[0]] };
+      return { ok: false, error: 'No visible OTP/2FA input found on page.' };
+    }
+    if (mode === 'pin') {
+      const split = findSplitBoxes(inputs);
+      if (split) return { ok: true, els: split };
+      const cand = inputs.find(i => {
+        if (!isCodeInput(i)) return false;
+        const meta = ((i.name || '') + ' ' + (i.id || '') + ' ' + (i.placeholder || '') + ' ' + (i.getAttribute('aria-label') || '') + ' ' + (i.getAttribute('autocomplete') || '')).toLowerCase();
+        return /pin|passcode|mpin|security.?code/.test(meta);
+      });
+      if (cand) return { ok: true, els: [cand] };
+      const pwInputs = inputs.filter(i => (i.type || '').toLowerCase() === 'password');
+      if (pwInputs.length === 1) return { ok: true, els: [pwInputs[0]] };
+      return { ok: false, error: 'No visible PIN input found on page.' };
     }
     return { ok: false, error: 'Unknown mode' };
   }
-  const picked = pickElement();
+  const picked = pickTargets();
   if (!picked.ok) return picked;
-  const el = picked.el;
-  if (!isVisible(el)) return { ok: false, error: 'Target input is not visible or editable.' };
-  const tag = (el.tagName || '').toLowerCase();
-  if (tag !== 'input') return { ok: false, error: 'Target element must be an <input>.' };
-  const inputType = (el.type || 'text').toLowerCase();
-  if (mode === 'password' && inputType !== 'password') {
-    return { ok: false, error: 'Refused: password target must be <input type="password"> (got type=' + inputType + ').' };
+  const targets = picked.els;
+  for (const el of targets) {
+    if (!isVisible(el)) return { ok: false, error: 'Target input is not visible or editable.' };
+    if ((el.tagName || '').toLowerCase() !== 'input') return { ok: false, error: 'Target element must be an <input>.' };
+    const t = (el.type || 'text').toLowerCase();
+    if (mode === 'password' && t !== 'password') {
+      return { ok: false, error: 'Refused: password target must be <input type="password"> (got type=' + t + ').' };
+    }
+    if ((mode === 'totp' || mode === 'otp' || mode === 'pin') && !CODE_TYPES.includes(t)) {
+      return { ok: false, error: 'Refused: code/PIN target must be a text/tel/number/password input (got type=' + t + ').' };
+    }
+  }
+  const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+  for (const el of targets) {
+    setter.call(el, '');
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+  targets[0].scrollIntoView({ block: 'center', inline: 'center' });
+  targets[0].focus();
+  window.__agyVaultTargets = targets;
+  window.__agyVaultTarget = targets[0];
+  window.__agyVaultLastForm = targets[0].form || null;
+  return {
+    ok: true,
+    count: targets.length,
+    split: targets.length > 1,
+    type: (targets[0].type || 'text').toLowerCase(),
+  };
+})
+"""
+
+_JS_FOCUS_SPLIT_BOX = """
+(function(idx) {
+  const targets = window.__agyVaultTargets;
+  if (!Array.isArray(targets) || idx < 0 || idx >= targets.length) {
+    return { ok: false, error: 'Split input index out of range.' };
+  }
+  const el = targets[idx];
+  if (!el || el.disabled || el.readOnly) {
+    return { ok: false, error: 'Split input box is not editable.' };
   }
   el.scrollIntoView({ block: 'center', inline: 'center' });
   el.focus();
-  // Clear any existing value using React/Vue-compatible native setter
-  const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
-  setter.call(el, '');
-  el.dispatchEvent(new Event('input', { bubbles: true }));
-  window.__agyVaultTarget = el;
-  return { ok: true, type: inputType };
+  if (el.value) {
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+    setter.call(el, '');
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+  return { ok: true, idx: idx };
 })
 """
 
 _JS_VERIFY_AND_DISPATCH = """
 (function(expectedLen) {
-  const el = window.__agyVaultTarget;
+  const targets = Array.isArray(window.__agyVaultTargets) && window.__agyVaultTargets.length > 0
+    ? window.__agyVaultTargets
+    : (window.__agyVaultTarget ? [window.__agyVaultTarget] : []);
+  delete window.__agyVaultTargets;
   delete window.__agyVaultTarget;
-  if (!el) return { ok: false, len: 0 };
-  el.dispatchEvent(new Event('input', { bubbles: true }));
-  el.dispatchEvent(new Event('change', { bubbles: true }));
-  return { ok: el.value.length > 0, len: el.value.length, matched: el.value.length === expectedLen };
+  if (targets.length === 0) return { ok: false, len: 0 };
+  let totalLen = 0;
+  for (const el of targets) {
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+    totalLen += String(el.value || '').length;
+  }
+  return {
+    ok: totalLen > 0,
+    len: totalLen,
+    matched: totalLen === expectedLen,
+    split_boxes: targets.length > 1 ? targets.length : 0,
+  };
 })
 """
 
 _JS_SUBMIT_FORM = """
 (function() {
+  const lastForm = window.__agyVaultLastForm || null;
+  delete window.__agyVaultLastForm;
   const pw = Array.from(document.querySelectorAll('input[type="password"]'))
     .find(el => {
       const r = el.getBoundingClientRect();
       return r.width > 0 && r.height > 0;
     });
-  const form = (pw && pw.form) || document.querySelector('form');
+  const form = lastForm || (pw && pw.form) || document.querySelector('form');
   if (form) {
     const btn = form.querySelector('button[type="submit"], input[type="submit"], button:not([type="button"]):not([type="reset"])');
     if (btn && !btn.disabled) {
@@ -1050,7 +1203,7 @@ _JS_SUBMIT_FORM = """
     const r = b.getBoundingClientRect();
     if (r.width <= 0 || r.height <= 0 || b.disabled) return false;
     const txt = (b.innerText || b.value || b.getAttribute('aria-label') || '').trim().toLowerCase();
-    return /^(sign in|log in|login|submit|continue|next|verify)$/.test(txt);
+    return /^(sign in|log in|login|submit|continue|next|verify|confirm|ok|proceed|authenticate|unlock)$/.test(txt);
   });
   if (btns.length > 0) {
     btns[0].click();
@@ -1091,6 +1244,29 @@ class CdpCredentialInjector:
         if not isinstance(data, list):
             return []
         return [t for t in data if isinstance(t, dict) and t.get("type") == "page"]
+
+    async def list_open_tabs(self) -> list[dict[str, str]]:
+        """List strictly non-sensitive Chromium page tab summaries (id, origin, title)."""
+        if not self.configured:
+            return []
+        tabs = await asyncio.to_thread(self._list_tabs_sync)
+        out: list[dict[str, str]] = []
+        for t in tabs:
+            url = str(t.get("url") or "")
+            parsed = urllib.parse.urlparse(url)
+            if (parsed.scheme or "").lower() not in ("http", "https"):
+                continue
+            tid = str(t.get("id") or "").strip()
+            if not tid:
+                continue
+            out.append(
+                {
+                    "id": tid,
+                    "origin": safe_origin(url),
+                    "title": str(t.get("title") or "").strip()[:80] or safe_origin(url),
+                }
+            )
+        return out
 
     def _rewrite_ws_url(self, ws_url: str) -> str:
         """Rewrite Chromium's returned ws://localhost:9222/... to match configured cdp_url host:port."""
@@ -1149,7 +1325,12 @@ class CdpCredentialInjector:
         selector: str | None,
         mode: str,
         secret_value: str,
-    ) -> None:
+    ) -> int:
+        """
+        Focus the target input (or split 4-8 box group for totp/otp/pin) and inject via CDP
+        Input.insertText without ever placing secret characters inside JS source strings.
+        Returns split box count (0 for single input, N for N split boxes).
+        """
         sel_json = json.dumps(selector or "")
         mode_json = json.dumps(mode)
         pick = await self._eval_json(
@@ -1159,25 +1340,81 @@ class CdpCredentialInjector:
             err = (pick or {}).get("error") if isinstance(pick, dict) else "Focus failed"
             raise CdpError(str(err))
 
-        # Re-check activeElement right before inserting text (extra guard for password field!)
-        if mode == "password":
-            active_ok = await self._eval_json(
-                ws,
-                next_id,
-                "(function(){ const a=document.activeElement; return Boolean(a && a.tagName==='INPUT' && (a.type||'').toLowerCase()==='password'); })()",
-            )
-            if not active_ok:
-                raise CdpError("Refused: focused element is no longer <input type='password'>.")
+        is_split = bool(pick.get("split"))
+        box_count = int(pick.get("count") or 1)
 
-        # Inject via real trusted browser Input.insertText (never puts value into page JS source!)
-        next_id[0] += 1
-        await self._cdp_call(ws, next_id[0], "Input.insertText", {"text": secret_value})
+        if is_split and box_count > 1:
+            if len(secret_value) > box_count:
+                raise CdpError(
+                    f"Code length ({len(secret_value)}) exceeds {box_count} split input boxes."
+                )
+            for idx, ch in enumerate(secret_value):
+                step = await self._eval_json(
+                    ws, next_id, f"({_JS_FOCUS_SPLIT_BOX})({idx})"
+                )
+                if not isinstance(step, dict) or not step.get("ok"):
+                    err = (step or {}).get("error") if isinstance(step, dict) else "Split focus failed"
+                    raise CdpError(str(err))
+                next_id[0] += 1
+                await self._cdp_call(ws, next_id[0], "Input.insertText", {"text": ch})
+                if idx + 1 < len(secret_value):
+                    await asyncio.sleep(0.02)
+        else:
+            # Re-check activeElement right before inserting text (extra guard for password field!)
+            if mode == "password":
+                active_ok = await self._eval_json(
+                    ws,
+                    next_id,
+                    "(function(){ const a=document.activeElement; return Boolean(a && a.tagName==='INPUT' && (a.type||'').toLowerCase()==='password'); })()",
+                )
+                if not active_ok:
+                    raise CdpError("Refused: focused element is no longer <input type='password'>.")
+
+            # Inject via real trusted browser Input.insertText (never puts value into page JS source!)
+            next_id[0] += 1
+            await self._cdp_call(ws, next_id[0], "Input.insertText", {"text": secret_value})
 
         verify = await self._eval_json(
             ws, next_id, f"({_JS_VERIFY_AND_DISPATCH})({len(secret_value)})"
         )
         if not isinstance(verify, dict) or not verify.get("ok"):
             raise CdpError(f"Failed to fill {mode} field (input remained empty).")
+        return box_count if (is_split and box_count > 1) else 0
+
+    async def _submit_active_form(
+        self, ws: _MinimalWebSocket, next_id: list[int]
+    ) -> bool:
+        sub_res = await self._eval_json(ws, next_id, f"({_JS_SUBMIT_FORM})()")
+        if isinstance(sub_res, dict) and sub_res.get("ok"):
+            return True
+        # Fallback: press Enter via CDP on the focused input
+        next_id[0] += 1
+        await self._cdp_call(
+            ws,
+            next_id[0],
+            "Input.dispatchKeyEvent",
+            {
+                "type": "keyDown",
+                "key": "Enter",
+                "code": "Enter",
+                "windowsVirtualKeyCode": 13,
+                "nativeVirtualKeyCode": 13,
+            },
+        )
+        next_id[0] += 1
+        await self._cdp_call(
+            ws,
+            next_id[0],
+            "Input.dispatchKeyEvent",
+            {
+                "type": "keyUp",
+                "key": "Enter",
+                "code": "Enter",
+                "windowsVirtualKeyCode": 13,
+                "nativeVirtualKeyCode": 13,
+            },
+        )
+        return True
 
     async def blind_fill(
         self,
@@ -1186,12 +1423,15 @@ class CdpCredentialInjector:
         username: str,
         password: str,
         totp_secret: str = "",
+        pin: str = "",
         user_selector: str | None = None,
         pass_selector: str | None = None,
         totp_selector: str | None = None,
+        pin_selector: str | None = None,
         fill_username: bool = True,
         fill_password: bool = True,
         fill_totp: bool = False,
+        fill_pin: bool = False,
         submit: bool = False,
         tab_id: str | None = None,
     ) -> dict[str, Any]:
@@ -1241,6 +1481,7 @@ class CdpCredentialInjector:
         ws = await _MinimalWebSocket.connect(ws_url, timeout=self.timeout_sec)
         next_id = [0]
         filled: list[str] = []
+        split_boxes = 0
         submitted = False
         try:
             # Re-verify LIVE window.location.href inside the page (anti-redirect race guard)
@@ -1268,53 +1509,135 @@ class CdpCredentialInjector:
                 if not totp_secret:
                     raise CdpError("TOTP requested, but this Bitwarden secret has no totp_secret saved.")
                 code = generate_totp(totp_secret)
-                await self._focus_and_insert(
+                sb = await self._focus_and_insert(
                     ws, next_id, selector=totp_selector, mode="totp", secret_value=code
                 )
+                if sb:
+                    split_boxes = sb
                 filled.append("totp")
 
-            if submit:
-                sub_res = await self._eval_json(ws, next_id, f"({_JS_SUBMIT_FORM})()")
-                if isinstance(sub_res, dict) and sub_res.get("ok"):
-                    submitted = True
-                else:
-                    # Fallback: press Enter via CDP on the focused input
-                    next_id[0] += 1
-                    await self._cdp_call(
-                        ws,
-                        next_id[0],
-                        "Input.dispatchKeyEvent",
-                        {
-                            "type": "keyDown",
-                            "key": "Enter",
-                            "code": "Enter",
-                            "windowsVirtualKeyCode": 13,
-                            "nativeVirtualKeyCode": 13,
-                        },
-                    )
-                    next_id[0] += 1
-                    await self._cdp_call(
-                        ws,
-                        next_id[0],
-                        "Input.dispatchKeyEvent",
-                        {
-                            "type": "keyUp",
-                            "key": "Enter",
-                            "code": "Enter",
-                            "windowsVirtualKeyCode": 13,
-                            "nativeVirtualKeyCode": 13,
-                        },
-                    )
-                    submitted = True
+            if fill_pin:
+                if not pin:
+                    raise CdpError("PIN requested, but this Bitwarden secret has no PIN saved.")
+                sb = await self._focus_and_insert(
+                    ws, next_id, selector=pin_selector, mode="pin", secret_value=pin
+                )
+                if sb:
+                    split_boxes = sb
+                filled.append("pin")
 
-            return {
+            if submit:
+                submitted = await self._submit_active_form(ws, next_id)
+
+            res: dict[str, Any] = {
                 "ok": True,
                 "origin": origin,
                 "tab_id": str(chosen.get("id") or ""),
                 "filled": filled,
                 "submitted": submitted,
             }
+            if split_boxes:
+                res["split_boxes"] = split_boxes
+            return res
         finally:
+            await ws.close()
+
+    async def blind_fill_ephemeral_code(
+        self,
+        *,
+        code: str,
+        allowed_domains: list[str] | None = None,
+        tab_id: str | None = None,
+        selector: str | None = None,
+        mode: str = "otp",
+        submit: bool = True,
+    ) -> dict[str, Any]:
+        """
+        Blind-inject an ephemeral one-time code (SMS/email OTP or temporary PIN) entered in
+        the authenticated HA Ingress Vault UI directly into Chromium. Never logged or stored.
+        """
+        if not self.configured:
+            raise CdpError("Chromium CDP is not configured (set chromium_cdp_url in add-on options).")
+        clean_code = (code or "").strip()
+        if not clean_code or len(clean_code) > 32:
+            raise ValueError("One-time code must be 1 to 32 characters.")
+        norm_mode = "pin" if str(mode or "").strip().lower() == "pin" else "otp"
+        norm_domains = normalize_domains(allowed_domains) if allowed_domains else []
+        if not tab_id and not norm_domains:
+            raise ValueError("Select a Chromium tab or specify an allowed domain for one-time code injection.")
+
+        tabs = await asyncio.to_thread(self._list_tabs_sync)
+        if not tabs:
+            raise CdpError("No open Chromium page tabs found.")
+
+        chosen: dict[str, Any] | None = None
+        if tab_id:
+            for t in tabs:
+                if str(t.get("id") or "") == tab_id:
+                    chosen = t
+                    break
+            if chosen is None:
+                raise CdpError(f"Chromium tab {tab_id!r} not found.")
+            if norm_domains and not is_url_allowed_for_domains(str(chosen.get("url") or ""), norm_domains):
+                raise CdpError(
+                    f"Domain pinning mismatch: selected tab {safe_origin(str(chosen.get('url') or ''))} "
+                    f"is not in {norm_domains}."
+                )
+        else:
+            for t in tabs:
+                if is_url_allowed_for_domains(str(t.get("url") or ""), norm_domains):
+                    chosen = t
+                    break
+            if chosen is None:
+                open_origins = sorted({safe_origin(str(t.get("url") or "")) for t in tabs})
+                raise CdpError(
+                    f"Domain pinning mismatch: no open Chromium tab matches {norm_domains} "
+                    f"(open origins: {open_origins})."
+                )
+
+        chosen_url = str(chosen.get("url") or "")
+        expected_origin = safe_origin(chosen_url)
+        if expected_origin == "(unknown)":
+            raise CdpError("Selected Chromium tab does not have an HTTP/HTTPS origin.")
+
+        raw_ws_url = str(chosen.get("webSocketDebuggerUrl") or "")
+        if not raw_ws_url:
+            raise CdpError("Selected Chromium tab does not expose webSocketDebuggerUrl.")
+        ws_url = self._rewrite_ws_url(raw_ws_url)
+
+        ws = await _MinimalWebSocket.connect(ws_url, timeout=self.timeout_sec)
+        next_id = [0]
+        try:
+            # Anti-redirect race guard: re-verify LIVE window.location.href inside the page
+            live_url = await self._eval_json(ws, next_id, "window.location.href")
+            live_origin = safe_origin(str(live_url or ""))
+            if norm_domains:
+                if not isinstance(live_url, str) or not is_url_allowed_for_domains(live_url, norm_domains):
+                    raise CdpError(
+                        f"Domain pinning mismatch on live tab: {live_origin} not in {norm_domains}."
+                    )
+            else:
+                if live_origin != expected_origin:
+                    raise CdpError(
+                        f"Tab navigated unexpectedly ({expected_origin} -> {live_origin}); injection aborted."
+                    )
+
+            split_boxes = await self._focus_and_insert(
+                ws, next_id, selector=selector, mode=norm_mode, secret_value=clean_code
+            )
+            submitted = await self._submit_active_form(ws, next_id) if submit else False
+            res: dict[str, Any] = {
+                "ok": True,
+                "origin": live_origin,
+                "tab_id": str(chosen.get("id") or ""),
+                "filled": [norm_mode],
+                "submitted": submitted,
+            }
+            if split_boxes:
+                res["split_boxes"] = split_boxes
+            return res
+        finally:
+            del clean_code
             await ws.close()
 
 
@@ -1338,12 +1661,14 @@ class VaultBroker:
         pending: PendingRequestStore | None = None,
         socket_path: str = DEFAULT_VAULT_SOCKET,
         on_secret_saved: Callable[[PendingCredentialRequest | None, dict[str, Any]], Awaitable[None]] | None = None,
+        on_otp_injected: Callable[[PendingCredentialRequest | None, dict[str, Any]], Awaitable[None]] | None = None,
     ) -> None:
         self.bws = bws
         self.cdp = cdp
         self.pending = pending or PendingRequestStore()
         self.socket_path = socket_path
         self.on_secret_saved = on_secret_saved
+        self.on_otp_injected = on_otp_injected
         self._server: asyncio.AbstractServer | None = None
 
     async def start_socket_server(self) -> None:
@@ -1388,6 +1713,7 @@ class VaultBroker:
         username: str,
         password: str,
         totp_secret: str = "",
+        pin: str = "",
         request_id: str = "",
     ) -> dict[str, Any]:
         """Save credentials from the HA Ingress UI straight to Bitwarden (zero logging)."""
@@ -1399,6 +1725,7 @@ class VaultBroker:
             username=username,
             password=password,
             totp_secret=totp_secret,
+            pin=pin,
         )
         req = self.pending.consume(request_id) if request_id else None
         if self.on_secret_saved is not None:
@@ -1407,6 +1734,49 @@ class VaultBroker:
             except Exception as exc:
                 log.warning("[vault] Post-save callback failed: %s", exc)
         return meta
+
+    async def inject_otp_from_ui(
+        self,
+        *,
+        code: str,
+        tab_id: str = "",
+        domains: str | list[str] = "",
+        selector: str = "",
+        mode: str = "otp",
+        submit: bool = True,
+        request_id: str = "",
+    ) -> dict[str, Any]:
+        """
+        Blind-inject an ephemeral one-time code / PIN from the HA Ingress UI straight into
+        Chromium without ever storing it in Bitwarden, disk, logs, or LLM context.
+        """
+        pending_req = self.pending.get(request_id) if request_id else None
+        eff_domains = normalize_domains(domains) if domains else []
+        if not eff_domains and pending_req is not None and pending_req.domains:
+            eff_domains = list(pending_req.domains)
+
+        res = await self.cdp.blind_fill_ephemeral_code(
+            code=code,
+            allowed_domains=eff_domains or None,
+            tab_id=(tab_id or "").strip() or None,
+            selector=(selector or "").strip() or None,
+            mode=mode,
+            submit=bool(submit),
+        )
+        consumed = self.pending.consume(request_id) if request_id else None
+        log.info(
+            "[vault] blind-injected ephemeral %s origin=%s split_boxes=%s submitted=%s",
+            res.get("filled"),
+            res.get("origin"),
+            res.get("split_boxes", 0),
+            res.get("submitted"),
+        )
+        if self.on_otp_injected is not None:
+            try:
+                await self.on_otp_injected(consumed, res)
+            except Exception as exc:
+                log.warning("[vault] Post-OTP-inject callback failed: %s", exc)
+        return res
 
     async def handle_broker_request(self, req: dict[str, Any]) -> dict[str, Any]:
         """Handle restricted JSON-RPC requests from non-root `vault-list` / `vault-fill`."""
@@ -1432,22 +1802,26 @@ class VaultBroker:
                         username=payload["username"],
                         password=payload["password"],
                         totp_secret=payload["totp_secret"],
+                        pin=payload.get("pin", ""),
                         user_selector=req.get("user_selector") or None,
                         pass_selector=req.get("pass_selector") or None,
                         totp_selector=req.get("totp_selector") or None,
+                        pin_selector=req.get("pin_selector") or None,
                         fill_username=bool(req.get("fill_username", True)),
                         fill_password=bool(req.get("fill_password", True)),
                         fill_totp=bool(req.get("fill_totp", False)),
+                        fill_pin=bool(req.get("fill_pin", False)),
                         submit=bool(req.get("submit", False)),
                         tab_id=req.get("tab_id") or None,
                     )
                     res["secret"] = meta["key"]
                     res["label"] = meta["label"]
                     log.info(
-                        "[vault] blind-filled key=%s origin=%s filled=%s submitted=%s",
+                        "[vault] blind-filled key=%s origin=%s filled=%s split_boxes=%s submitted=%s",
                         meta["key"],
                         res.get("origin"),
                         res.get("filled"),
+                        res.get("split_boxes", 0),
                         res.get("submitted"),
                     )
                     return res

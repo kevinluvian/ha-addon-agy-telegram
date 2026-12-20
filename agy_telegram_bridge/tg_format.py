@@ -1346,8 +1346,16 @@ _VAULT_REQUEST_RE = re.compile(
     r"\[\[\s*request_credential\s*:\s*([^\]]+?)\s*\]\]",
     re.IGNORECASE,
 )
+_OTP_REQUEST_RE = re.compile(
+    r"\[\[\s*request_otp\s*:\s*([^\]]+?)\s*\]\]",
+    re.IGNORECASE,
+)
+_BROWSER_ACTION_RE = re.compile(
+    r"\[\[\s*request_browser_action\s*:\s*([^\]]+?)\s*\]\]",
+    re.IGNORECASE,
+)
 _VAULT_REQUEST_PARTIAL_TAIL_RE = re.compile(
-    r"\[\[\s*request_credential\b[^\]]*\Z",
+    r"\[\[\s*request_(?:credential|otp|browser_action)\b[^\]]*\Z",
     re.IGNORECASE,
 )
 
@@ -1387,11 +1395,76 @@ def extract_vault_requests(markdown: str) -> tuple[str, list[tuple[str, str, lis
     return (cleaned, requests)
 
 
+def extract_otp_requests(markdown: str) -> tuple[str, list[tuple[str, list[str]]]]:
+    """
+    Extract `[[request_otp: Label | domain1, domain2]]` directives outside fenced code blocks.
+
+    Returns `(cleaned_markdown, requests)` where each entry is `(label, domains)`.
+    """
+    if not markdown:
+        return ("", [])
+    requests: list[tuple[str, list[str]]] = []
+    out_parts: list[str] = []
+
+    for is_fence, seg in _split_fenced_segments(markdown):
+        if is_fence:
+            out_parts.append(seg)
+            continue
+
+        def _replace(m: re.Match[str]) -> str:
+            body = m.group(1).strip()
+            parts = [p.strip() for p in body.split("|")]
+            label = parts[0] if len(parts) >= 1 and parts[0] else "One-Time Code"
+            dom_raw = parts[1] if len(parts) >= 2 else ""
+            domains = [d.strip() for d in re.split(r"[,\s;]+", dom_raw) if d.strip()]
+            requests.append((label, domains))
+            return ""
+
+        out_parts.append(_OTP_REQUEST_RE.sub(_replace, seg))
+
+    cleaned = "".join(out_parts)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    return (cleaned, requests)
+
+
+def extract_browser_action_requests(markdown: str) -> tuple[str, list[tuple[str, str]]]:
+    """
+    Extract `[[request_browser_action: reason | optional_domain]]` directives outside fenced code blocks.
+
+    Returns `(cleaned_markdown, actions)` where each entry is `(reason, domain)`.
+    """
+    if not markdown:
+        return ("", [])
+    actions: list[tuple[str, str]] = []
+    out_parts: list[str] = []
+
+    for is_fence, seg in _split_fenced_segments(markdown):
+        if is_fence:
+            out_parts.append(seg)
+            continue
+
+        def _replace(m: re.Match[str]) -> str:
+            body = m.group(1).strip()
+            parts = [p.strip() for p in body.split("|")]
+            reason = parts[0] if len(parts) >= 1 and parts[0] else "Complete the manual verification step in Chromium"
+            domain = parts[1] if len(parts) >= 2 else ""
+            actions.append((reason, domain))
+            return ""
+
+        out_parts.append(_BROWSER_ACTION_RE.sub(_replace, seg))
+
+    cleaned = "".join(out_parts)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    return (cleaned, actions)
+
+
 def strip_vault_request_tags(markdown: str) -> str:
-    """Strip completed and in-flight `[[request_credential:...]]` tags for streaming previews."""
+    """Strip completed and in-flight vault/OTP/browser-handoff tags for streaming previews."""
     if not markdown:
         return ""
     cleaned, _ = extract_vault_requests(markdown)
+    cleaned, _ = extract_otp_requests(cleaned)
+    cleaned, _ = extract_browser_action_requests(cleaned)
     cleaned = _VAULT_REQUEST_PARTIAL_TAIL_RE.sub("", cleaned)
     return cleaned.strip()
 

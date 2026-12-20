@@ -110,7 +110,7 @@ class TestConfigYamlAndParity(unittest.TestCase):
         self.run_text = RUN_SH.read_text(encoding="utf-8")
 
     def test_config_yaml_metadata_and_shutdown_timeout(self) -> None:
-        self.assertEqual(self.cfg["version"], "2.1.1")
+        self.assertEqual(self.cfg["version"], "2.2.0")
         self.assertEqual(self.cfg["slug"], "agy_telegram_bridge")
         self.assertEqual(self.cfg["arch"], ["aarch64", "amd64"])
         self.assertTrue(self.cfg["homeassistant_api"])
@@ -189,7 +189,14 @@ class TestConfigYamlAndParity(unittest.TestCase):
         self.assertIn("group_wake_words", options)
         self.assertIn("group_wake_word_max_typos", options)
         self.assertIn("wake_word", schema["group_mode"])
-        for vk in ("ha_external_url", "bws_access_token", "bws_project_id", "bws_server_url", "chromium_cdp_url"):
+        for vk in (
+            "ha_external_url",
+            "bws_access_token",
+            "bws_project_id",
+            "bws_server_url",
+            "chromium_cdp_url",
+            "chromium_addon_slug",
+        ):
             self.assertIn(vk, options)
         # Ensure existing v1.0.4 agy_mode choices remain valid
         for mode in ("auto", "turbo", "accept-edits", "plan", "default"):
@@ -685,8 +692,8 @@ class TestPersonasAndPublicPrivacy(unittest.TestCase):
         self.assertIn("--no-verify", ha_skill)
         self.assertIn("memory/topics/home.md", ha_skill)
 
-        # README & personas match v2.1.1
-        self.assertIn("v2.1.1", readme)
+        # README & personas match v2.2.0
+        self.assertIn("v2.2.0", readme)
         self.assertIn("turn_timeout_sec", readme)
         self.assertIn("group_wake_words", readme)
         self.assertIn("group_wake_word_max_typos", readme)

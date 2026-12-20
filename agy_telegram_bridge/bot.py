@@ -28,6 +28,7 @@ import shlex
 import signal
 import sys
 import time
+import urllib.parse
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -48,6 +49,8 @@ try:
         RECOMMENDED_PROCESSING_EMOJIS,
         TELEGRAM_RICH_MAX_LEN,
         TELEGRAM_TEXT_MAX_LEN,
+        extract_browser_action_requests,
+        extract_otp_requests,
         extract_outbound_media,
         extract_vault_requests,
         flatten_rich_message,
@@ -87,6 +90,8 @@ except ImportError:
         RECOMMENDED_PROCESSING_EMOJIS,
         TELEGRAM_RICH_MAX_LEN,
         TELEGRAM_TEXT_MAX_LEN,
+        extract_browser_action_requests,
+        extract_otp_requests,
         extract_outbound_media,
         extract_vault_requests,
         flatten_rich_message,
@@ -165,6 +170,7 @@ KNOWN_COMMANDS: frozenset[str] = frozenset(
         "compact",
         "vault",
         "savepass",
+        "browser",
     }
 )
 
@@ -1501,6 +1507,7 @@ class BridgeBot:
         self.ha_external_url = os.environ.get("HA_EXTERNAL_URL", "").strip().rstrip("/")
         self.ha_addon_slug = os.environ.get("HA_ADDON_SLUG", "").strip()
         self.ha_ingress_panel: bool = True
+        self.chromium_addon_slug = os.environ.get("CHROMIUM_ADDON_SLUG", "").strip()
         bws_token = os.environ.get("BWS_ACCESS_TOKEN", "").strip()
         bws_project_id = os.environ.get("BWS_PROJECT_ID", "").strip()
         bws_server_url = os.environ.get("BWS_SERVER_URL", "").strip()
@@ -1509,6 +1516,7 @@ class BridgeBot:
         self.vault_socket_path = os.environ.get("VAULT_SOCKET_PATH", "").strip()
         self.ingress_port = parse_int(os.environ.get("INGRESS_PORT", "0"), 0)
         self.ttyd_internal_port = parse_int(os.environ.get("TTYD_INTERNAL_PORT", "8098"), 8098)
+        self._pending_browser_handoffs: dict[str, dict[str, Any]] = {}
 
         extra_secrets = [s for s in (token, bws_token) if s]
 
@@ -1547,6 +1555,7 @@ class BridgeBot:
             pending=PendingRequestStore(),
             socket_path=self.vault_socket_path or "/run/agy-vault.sock",
             on_secret_saved=self._on_vault_secret_saved,
+            on_otp_injected=self._on_vault_otp_injected,
         )
         self.vault_ingress: VaultIngressServer | None = (
             VaultIngressServer(
@@ -1966,15 +1975,59 @@ class BridgeBot:
             return f"{self.ha_external_url}/app/{self.ha_addon_slug}/ingress"
         return f"{self.ha_external_url}/config/apps"
 
-    def _vault_open_keyboard(self) -> dict[str, Any] | None:
+    def _vault_open_keyboard(self, *, label: str = "🔐 Open HA Vault UI") -> dict[str, Any] | None:
         url = self._vault_ingress_url()
         if not url:
             return None
         return {
             "inline_keyboard": [
-                [{"text": "🔐 Open HA Vault UI", "url": url}]
+                [{"text": label, "url": url}]
             ]
         }
+
+    def _chromium_ingress_url(self) -> str:
+        """Build the Home Assistant Ingress URL for the live Chromium add-on Web UI."""
+        raw_slug = (self.chromium_addon_slug or "").strip()
+        if raw_slug.startswith(("http://", "https://")):
+            return raw_slug
+        if not self.ha_external_url:
+            return ""
+        if raw_slug:
+            if raw_slug.startswith("/"):
+                return f"{self.ha_external_url}{raw_slug}"
+            return f"{self.ha_external_url}/app/{raw_slug}/ingress"
+        if self.cdp_injector.cdp_url:
+            try:
+                host = (urllib.parse.urlparse(self.cdp_injector.cdp_url).hostname or "").strip().lower()
+            except Exception:
+                host = ""
+            if re.fullmatch(r"(?:[0-9a-f]{8}|local)-[a-z0-9][a-z0-9_-]*", host):
+                derived = host.replace("-", "_")
+                return f"{self.ha_external_url}/app/{derived}/ingress"
+        return f"{self.ha_external_url}/config/apps"
+
+    def _sweep_browser_handoffs(self) -> None:
+        now = time.time()
+        expired = [hid for hid, rec in self._pending_browser_handoffs.items() if rec.get("expires_at", 0) <= now]
+        for hid in expired:
+            self._pending_browser_handoffs.pop(hid, None)
+        if len(self._pending_browser_handoffs) > 50:
+            oldest = sorted(self._pending_browser_handoffs.items(), key=lambda kv: kv[1].get("created_at", 0))
+            for hid, _ in oldest[: len(self._pending_browser_handoffs) - 50]:
+                self._pending_browser_handoffs.pop(hid, None)
+
+    def _browser_handoff_keyboard(self, handoff_id: str) -> dict[str, Any]:
+        rows: list[list[dict[str, Any]]] = []
+        url = self._chromium_ingress_url()
+        if url:
+            rows.append([{"text": "🌐 Open Chromium", "url": url}])
+        rows.append(
+            [
+                {"text": "✅ Done — Continue", "callback_data": f"bh:done:{handoff_id}"},
+                {"text": "❌ Cancel", "callback_data": f"bh:cancel:{handoff_id}"},
+            ]
+        )
+        return {"inline_keyboard": rows}
 
     async def _on_vault_secret_saved(
         self, req: PendingCredentialRequest | None, meta: dict[str, Any]
@@ -2017,6 +2070,64 @@ class BridgeBot:
                 f'[Vault confirmation: Owner saved Bitwarden credential "{key}" ("{label}") '
                 f"for allowed domain(s): {domains}. Passwords are never visible to you — "
                 f"use `vault-fill --secret {key} --submit` on the matching Chromium tab to proceed.]"
+            )
+            asyncio.create_task(
+                self._run_turn_and_drain_queue(
+                    sess_key=sess_key,
+                    chat_id=chat_id,
+                    chat_type="private",
+                    chat_title="",
+                    thread_id=thread_id or 0,
+                    msg_id=None,
+                    sender_id=self.owner_user_id,
+                    sender_name=self.owner_name or "Owner",
+                    prompt_text=followup,
+                    business_connection_id=None,
+                )
+            )
+
+    async def _on_vault_otp_injected(
+        self, req: PendingCredentialRequest | None, res: dict[str, Any]
+    ) -> None:
+        """Notify owner DM (and waiting agent turn, if requested) after blind one-time code inject."""
+        origin = str(res.get("origin") or "Chromium")
+        split_n = int(res.get("split_boxes") or 0)
+        submitted = bool(res.get("submitted"))
+        box_note = f" ({split_n} split boxes)" if split_n else ""
+        sub_note = " and submitted" if submitted else ""
+        chat_id = req.chat_id if req is not None else self.owner_user_id
+        thread_id = req.thread_id if req is not None else None
+
+        if req is not None and req.prompt_msg_id:
+            try:
+                await self.tg.call(
+                    "editMessageReplyMarkup",
+                    {
+                        "chat_id": chat_id,
+                        "message_id": req.prompt_msg_id,
+                        "reply_markup": {"inline_keyboard": []},
+                    },
+                    timeout=10.0,
+                )
+            except Exception:
+                pass
+
+        try:
+            await self.tg.send_formatted_text(
+                chat_id,
+                f"⚡ Blind-injected one-time code into `{origin}`{box_note}{sub_note}.",
+                rich_mode="off",
+                message_thread_id=thread_id or None,
+            )
+        except Exception as exc:
+            log.warning("Failed sending OTP injection confirmation DM: %s", exc)
+
+        if req is not None and req.notify_agent:
+            sess_key = self._session_key(chat_id, thread_id)
+            followup = (
+                f"[Vault confirmation: Owner blindly injected the one-time verification code into "
+                f"Chromium on {origin}{box_note} (submitted={submitted}). The code is never visible "
+                f"to you — inspect the current Chromium tab state now and continue the task.]"
             )
             asyncio.create_task(
                 self._run_turn_and_drain_queue(
@@ -2124,7 +2235,8 @@ class BridgeBot:
             {"command": "memory", "description": "Inspect, search, sync, or dream memory"},
             {"command": "remember", "description": "Save a fact to persistent memory"},
             {"command": "forget", "description": "Remove matching facts from memory"},
-            {"command": "vault", "description": "Save or list Bitwarden logins via HA Vault UI"},
+            {"command": "vault", "description": "Save/list Bitwarden logins or inject one-time code"},
+            {"command": "browser", "description": "Open live Chromium UI & inspect open tabs"},
             {"command": "fast", "description": "One-shot fast query (Hydrogen Low)"},
             {"command": "deep", "description": "One-shot deep query (Neon High)"},
             {"command": "compact", "description": "Compact current conversation context"},
@@ -2931,7 +3043,8 @@ class BridgeBot:
                 "- `/topic <name|rename|delete>` — Manage chat topics\n"
                 "- `/memory [search|topics|sync|dream]` — Inspect or sync memory\n"
                 "- `/remember <fact>` / `/forget [--force] <keyword>` — Instant memory updates\n"
-                "- `/vault [list | <name> [domain]]` — Save/list Bitwarden logins via HA Vault UI *(private DM only)*\n"
+                "- `/vault [list | otp [domain] | <name> [domain]]` — Save/list Bitwarden logins or blind-inject OTP *(private DM only)*\n"
+                "- `/browser` — Open live Chromium Web UI & list open tabs *(private DM only)*\n"
                 "- `/fast <prompt>` / `/deep <prompt>` — One-shot fast or deep query\n"
                 "- `/compact [focus]` — Compact current conversation context"
             )
@@ -3338,6 +3451,68 @@ class BridgeBot:
             )
             return
 
+        if cmd == "browser":
+            await self._handle_browser_command(
+                args, chat_id, chat_type, thread_id, msg_id, user_id, ephemeral_id, biz_id
+            )
+            return
+
+    async def _handle_browser_command(
+        self,
+        args: str,
+        chat_id: int,
+        chat_type: str,
+        thread_id: int,
+        msg_id: int | None,
+        user_id: int,
+        ephemeral_id: str | None,
+        biz_id: str | None,
+    ) -> None:
+        """Private-DM helper to open the live Chromium HA Ingress UI and inspect open tab origins."""
+        if chat_type != "private" or biz_id:
+            await self._send_command_reply(
+                chat_id,
+                chat_type,
+                user_id,
+                "🌐 `/browser` is restricted to private DMs for security.",
+                thread_id=thread_id,
+                msg_id=msg_id,
+                incoming_ephemeral_id=ephemeral_id,
+                prefer_ephemeral=True,
+                private_sensitive=True,
+                business_connection_id=biz_id,
+            )
+            return
+
+        lines = ["🌐 **Chromium Live Browser**"]
+        if not self.cdp_injector.configured:
+            lines.append("Chromium CDP is not configured (`chromium_cdp_url` is empty).")
+        else:
+            try:
+                tabs = await self.cdp_injector.list_open_tabs()
+                if tabs:
+                    lines.append("**Open Tabs:**")
+                    for t in tabs[:8]:
+                        lines.append(f"- `{t['origin']}` — {t['title']}")
+                else:
+                    lines.append("No open HTTP/HTTPS tabs in Chromium right now.")
+            except Exception as exc:
+                lines.append(f"Could not reach Chromium CDP: `{exc}`")
+
+        url = self._chromium_ingress_url()
+        kb = {"inline_keyboard": [[{"text": "🌐 Open Chromium", "url": url}]]} if url else None
+        if not url:
+            lines.append("\n*(Set `ha_external_url` in the add-on config to get a one-tap Open Chromium button.)*")
+
+        await self.tg.send_formatted_text(
+            chat_id,
+            "\n".join(lines),
+            rich_mode="off",
+            message_thread_id=thread_id or None,
+            reply_parameters={"message_id": msg_id, "allow_sending_without_reply": True} if msg_id else None,
+            reply_markup=kb,
+        )
+
     async def _handle_vault_command(
         self,
         args: str,
@@ -3381,8 +3556,12 @@ class BridgeBot:
                         lines = ["**Saved Bitwarden Logins (metadata only)**"]
                         for it in items:
                             doms = ", ".join(it.get("domains") or []) or "(no domain pinned)"
-                            totp = " · 2FA" if it.get("has_totp") else ""
-                            lines.append(f"- `{it['key']}` — {it['label']} (`{doms}`{totp})")
+                            badges = ""
+                            if it.get("has_totp"):
+                                badges += " · 2FA"
+                            if it.get("has_pin"):
+                                badges += " · PIN"
+                            lines.append(f"- `{it['key']}` — {it['label']} (`{doms}`{badges})")
                         body = "\n".join(lines)
                 except Exception as exc:
                     body = f"Could not list Bitwarden secrets: {exc}"
@@ -3393,6 +3572,36 @@ class BridgeBot:
                 message_thread_id=thread_id or None,
                 reply_parameters={"message_id": msg_id, "allow_sending_without_reply": True} if msg_id else None,
             )
+            return
+
+        if clean_args.lower() == "otp" or clean_args.lower().startswith("otp "):
+            rest = clean_args[3:].strip()
+            otp_domains = [d.strip() for d in re.split(r"[,\s;]+", rest) if d.strip() and ("." in d or ":" in d)]
+            otp_label = rest if rest and not otp_domains else ("One-Time Code" if not otp_domains else f"OTP ({otp_domains[0]})")
+            req = self.vault_broker.pending.create(
+                kind="otp",
+                label=otp_label,
+                domains=otp_domains,
+                chat_id=chat_id,
+                thread_id=thread_id or None,
+                notify_agent=False,
+            )
+            kb = self._vault_open_keyboard(label="⚡ Enter One-Time Code in HA Vault")
+            dom_note = f" (`{', '.join(req.domains)}`)" if req.domains else ""
+            body = (
+                f"⚡ Ready to blind-inject a one-time code / PIN for **{req.label}**{dom_note}.\n\n"
+                "Open the **HA Vault UI** to type the code straight into Chromium (never saved to Bitwarden, Telegram, or logs)."
+            )
+            sent = await self.tg.send_formatted_text(
+                chat_id,
+                body,
+                rich_mode="off",
+                message_thread_id=thread_id or None,
+                reply_parameters={"message_id": msg_id, "allow_sending_without_reply": True} if msg_id else None,
+                reply_markup=kb,
+            )
+            if sent and sent[-1].get("message_id"):
+                self.vault_broker.pending.set_prompt_msg_id(req.request_id, int(sent[-1]["message_id"]))
             return
 
         # Parse optional `<service name> [domain.com]` or `<slug> | <Label> | <domain.com>`
@@ -4339,11 +4548,16 @@ class BridgeBot:
 
                 clean_reply, media_items = extract_outbound_media(turn.text or "")
                 clean_reply, vault_requests = extract_vault_requests(clean_reply)
+                clean_reply, otp_requests = extract_otp_requests(clean_reply)
+                clean_reply, browser_actions = extract_browser_action_requests(clean_reply)
                 is_private_owner_dm = (chat_type == "private") and not business_connection_id
+                has_dm_prompt = is_private_owner_dm and bool(
+                    vault_requests or otp_requests or browser_actions
+                )
                 media_sent = 0
                 media_failures: list[str] = []
 
-                if clean_reply or (not media_items and not (vault_requests and is_private_owner_dm)):
+                if clean_reply or (not media_items and not has_dm_prompt):
                     reply_body = clean_reply or empty_fallback
                     try:
                         await responder.finalize(reply_body, reply_parameters=reply_params)
@@ -4378,7 +4592,7 @@ class BridgeBot:
                                 retry_exc,
                             )
                 else:
-                    # Media-only or vault-prompt-only reply: stop any active draft/preview cleanly
+                    # Media-only or vault/browser-prompt-only reply: stop any active draft/preview cleanly
                     await responder.lock_and_stop()
                     if responder.edit_message_id is not None and media_items:
                         attach_note = (
@@ -4431,6 +4645,86 @@ class BridgeBot:
                             succeeded = True
                         except Exception as v_exc:
                             log.warning("Failed sending vault request button to chat %s: %s", chat_id, v_exc)
+
+                if otp_requests and is_private_owner_dm:
+                    kb_otp = self._vault_open_keyboard(label="⚡ Enter One-Time Code in HA Vault")
+                    for label, domains in otp_requests[:2]:
+                        req_obj = self.vault_broker.pending.create(
+                            kind="otp",
+                            label=label,
+                            domains=domains,
+                            chat_id=chat_id,
+                            thread_id=thread_id or None,
+                            notify_agent=True,
+                        )
+                        dom_note = f" (`{', '.join(req_obj.domains)}`)" if req_obj.domains else ""
+                        if kb_otp is not None:
+                            prompt_line = (
+                                f"⚡ **One-Time Code / PIN Needed:** **{req_obj.label}**{dom_note}\n"
+                                "Tap below to enter the code in the Home Assistant Vault UI — it injects "
+                                "blindly straight into Chromium (never saved to Bitwarden, Telegram, or logs)."
+                            )
+                        else:
+                            prompt_line = (
+                                f"⚡ **One-Time Code / PIN Needed:** **{req_obj.label}**{dom_note}\n"
+                                "Open the add-on's **Open Web UI → 🔐 Vault** tab in Home Assistant to "
+                                "blind-inject the code into Chromium."
+                            )
+                        try:
+                            sent_o = await self.tg.send_formatted_text(
+                                chat_id,
+                                prompt_line,
+                                rich_mode="off",
+                                message_thread_id=thread_id or None,
+                                reply_parameters=None if clean_reply else reply_params,
+                                reply_markup=kb_otp,
+                            )
+                            if sent_o and sent_o[-1].get("message_id"):
+                                self.vault_broker.pending.set_prompt_msg_id(
+                                    req_obj.request_id, int(sent_o[-1]["message_id"])
+                                )
+                            succeeded = True
+                        except Exception as o_exc:
+                            log.warning("Failed sending OTP request button to chat %s: %s", chat_id, o_exc)
+
+                if browser_actions and is_private_owner_dm:
+                    self._sweep_browser_handoffs()
+                    for reason, domain in browser_actions[:2]:
+                        hid = secrets.token_urlsafe(9)
+                        now_ts = time.time()
+                        self._pending_browser_handoffs[hid] = {
+                            "chat_id": chat_id,
+                            "thread_id": thread_id or 0,
+                            "reason": reason[:300],
+                            "domain": domain[:120],
+                            "created_at": now_ts,
+                            "expires_at": now_ts + 900.0,  # 15 min
+                        }
+                        dom_note = f" (`{domain}`)" if domain else ""
+                        kb_bh = self._browser_handoff_keyboard(hid)
+                        open_hint = (
+                            "Tap **🌐 Open Chromium** below, complete the step directly in the browser, "
+                            "then return here and tap **✅ Done — Continue**."
+                            if self._chromium_ingress_url()
+                            else "Open your **Chromium** add-on Web UI in Home Assistant, complete the step, "
+                            "then tap **✅ Done — Continue** below."
+                        )
+                        prompt_line = (
+                            f"🌐 **Manual Browser Step Needed**{dom_note}\n"
+                            f"{reason}\n\n{open_hint}"
+                        )
+                        try:
+                            await self.tg.send_formatted_text(
+                                chat_id,
+                                prompt_line,
+                                rich_mode="off",
+                                message_thread_id=thread_id or None,
+                                reply_parameters=None if clean_reply else reply_params,
+                                reply_markup=kb_bh,
+                            )
+                            succeeded = True
+                        except Exception as bh_exc:
+                            log.warning("Failed sending browser handoff prompt to chat %s: %s", chat_id, bh_exc)
 
                 if media_items:
                     media_sent, media_failures = await self._deliver_outbound_media(
@@ -5056,6 +5350,65 @@ class BridgeBot:
                 )
                 return
 
+        if data.startswith("bh:"):
+            parts = data.split(":", 2)
+            action = parts[1] if len(parts) >= 2 else ""
+            hid = parts[2] if len(parts) >= 3 else ""
+            self._sweep_browser_handoffs()
+            rec = self._pending_browser_handoffs.get(hid)
+            if not rec or chat_id is None or str(chat.get("type") or "") != "private":
+                await self.tg.answer_callback_query(cb_id, text="Browser request expired.", show_alert=True)
+                return
+            if int(chat_id) != int(rec["chat_id"]):
+                await self.tg.answer_callback_query(cb_id, text="Unauthorized.", show_alert=True)
+                return
+            self._pending_browser_handoffs.pop(hid, None)
+            reason = str(rec.get("reason") or "manual browser step")
+            dom = str(rec.get("domain") or "")
+            dom_note = f" (`{dom}`)" if dom else ""
+            if action == "cancel":
+                await self.tg.answer_callback_query(cb_id, text="Cancelled.")
+                await self._edit_callback_message(
+                    f"❌ Manual browser step cancelled{dom_note}.",
+                    chat_id=chat_id,
+                    msg_id=msg_id,
+                    inline_msg_id=inline_msg_id,
+                    reply_markup=None,
+                )
+                return
+            if action == "done":
+                await self.tg.answer_callback_query(cb_id, text="Resuming…")
+                await self._edit_callback_message(
+                    f"✅ Browser step completed{dom_note} — resuming…",
+                    chat_id=chat_id,
+                    msg_id=msg_id,
+                    inline_msg_id=inline_msg_id,
+                    reply_markup=None,
+                )
+                bh_chat_id = int(rec["chat_id"])
+                bh_thread_id = int(rec.get("thread_id") or 0)
+                sess_key = self._session_key(bh_chat_id, bh_thread_id or None)
+                followup = (
+                    f"[Browser handoff completed: Owner finished the manual browser step "
+                    f"({reason}{f' on {dom}' if dom else ''}) directly in Chromium. "
+                    f"Inspect the current Chromium tab state now and continue the task.]"
+                )
+                asyncio.create_task(
+                    self._run_turn_and_drain_queue(
+                        sess_key=sess_key,
+                        chat_id=bh_chat_id,
+                        chat_type="private",
+                        chat_title="",
+                        thread_id=bh_thread_id,
+                        msg_id=None,
+                        sender_id=user_id,
+                        sender_name=self.owner_name or "Owner",
+                        prompt_text=followup,
+                        business_connection_id=None,
+                    )
+                )
+                return
+
         if data.startswith("inl:") and inline_msg_id:
             tok = data.split(":", 1)[1]
             query_text = self._inline_queries.pop(tok, "")
@@ -5303,7 +5656,7 @@ class BridgeBot:
 
     async def run(self) -> None:
         log.info(
-            "Starting Antigravity Telegram Bridge v2.1.1 (allowed_users=%s, workdir=%s, mode=%s, streaming=%s, rich=%s, group_mode=%s, wake_words=%s, wake_max_typos=%d, vault=%s, cdp=%s, agy_user=%s)",
+            "Starting Antigravity Telegram Bridge v2.2.0 (allowed_users=%s, workdir=%s, mode=%s, streaming=%s, rich=%s, group_mode=%s, wake_words=%s, wake_max_typos=%d, vault=%s, cdp=%s, agy_user=%s)",
             sorted(self.allowed_users),
             self.workdir,
             self.agy_mode,

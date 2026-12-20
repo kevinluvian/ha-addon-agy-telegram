@@ -1,13 +1,15 @@
-# Antigravity Telegram Bridge — Home Assistant OS Add-on (v2.1.1)
+# Antigravity Telegram Bridge — Home Assistant OS Add-on (v2.2.0)
 
-Run **Google Antigravity CLI (`agy`)** directly on **64-bit Home Assistant OS** (Raspberry Pi 3/4/5 `aarch64` or `amd64`) and chat with it from **Telegram** — with full **Telegram Bot API 10.5 AI Agents** support, low-latency streaming & session pre-warming, a **zero-logging Home Assistant Ingress Vault → Bitwarden Secrets Manager + blind Chromium CDP auto-fill** pipeline, **non-root `agy` OS isolation**, a refined **steward/butler persona**, **persistent cross-conversation memory** (with bi-directional private GitHub sync), and single-call local **Home Assistant** control via the Supervisor API.
+Run **Google Antigravity CLI (`agy`)** directly on **64-bit Home Assistant OS** (Raspberry Pi 3/4/5 `aarch64` or `amd64`) and chat with it from **Telegram** — with full **Telegram Bot API 10.5 AI Agents** support, low-latency streaming & session pre-warming, a **zero-logging Home Assistant Ingress Vault → Bitwarden Secrets Manager + blind Chromium CDP auto-fill (logins, 2FA/TOTP, static PINs, split-box OTPs & human-in-the-loop browser handoffs)** pipeline, **non-root `agy` OS isolation**, a refined **steward/butler persona**, **persistent cross-conversation memory** (with bi-directional private GitHub sync), and single-call local **Home Assistant** control via the Supervisor API.
 
-## Key Features (v2.1.1)
+## Key Features (v2.2.0)
 
-- **Zero-Logging Secure Vault (Bitwarden Secrets Manager + Blind Browser Login):**
-  - **HA Ingress 2-Tab Web UI (Zero Extra Ports):** The add-on's **Open Web UI** (port `8099`, protected by Home Assistant HTTPS & login) hosts both **🔐 Vault** and **💻 CLI Terminal**. Enter usernames, passwords, and optional 2FA/TOTP secrets straight into **Bitwarden Secrets Manager (`bws`)** in RAM — credentials never touch Telegram chat history, Telegram servers, logs, disk, or LLM context.
-  - **One-Tap DM Workflow:** Run `/vault [name] [domain]` in a private DM — or let `agy` emit `[[request_credential: slug | Label | domain.com]]` — to receive a button opening the pre-filled Vault form in Home Assistant.
-  - **Domain-Pinned Blind Chromium Fill (`vault-fill` / `vault-list`):** `agy` never sees passwords or `bws_access_token`. When logging into a site in a Chromium add-on over Chrome DevTools Protocol (CDP), `agy` calls `vault-fill --secret login/<slug> --submit`. The privileged broker verifies the live tab's origin against the secret's pinned domains and checks that the password field is a real `<input type="password">` before injecting credentials directly via CDP.
+- **Zero-Logging Secure Vault (Bitwarden Secrets Manager + Blind Browser Login + Human-in-the-Loop Handoffs):**
+  - **HA Ingress 2-Tab Web UI (Zero Extra Ports):** The add-on's **Open Web UI** (port `8099`, protected by Home Assistant HTTPS & login) hosts both **🔐 Vault** and **💻 CLI Terminal**. Enter usernames, passwords, optional 2FA/TOTP secrets, and optional static account/wallet PINs straight into **Bitwarden Secrets Manager (`bws`)** in RAM — credentials never touch Telegram chat history, Telegram servers, logs, disk, or LLM context.
+  - **Blind One-Time Code / PIN Inject & Split-Box Support:** Enter ephemeral SMS/email/app OTPs directly in the HA Vault UI (never saved to Bitwarden, Telegram, or logs) — or trigger via `/vault otp` or `[[request_otp: Label | domain.com]]`. Both `vault-fill` (`--totp`, `--pin`, `--pin-only`) and blind OTP injection automatically handle single `<input>` boxes and 4–8 split single-digit OTP/PIN boxes via CDP.
+  - **Human-in-the-Loop Browser Handoff (`[[request_browser_action:...]]` & `/browser`):** When `agy` hits a CAPTCHA, slider puzzle, QR code, virtual keypad, or banking app approval, it pauses and sends a private DM with a one-tap **🌐 Open Chromium** Ingress button plus **✅ Done — Continue** and **❌ Cancel** buttons so you complete the step directly in Chromium and resume seamlessly.
+  - **One-Tap DM Workflow:** Run `/vault [list | otp [domain] | <name> [domain]]` in a private DM — or let `agy` emit `[[request_credential: slug | Label | domain.com]]` — to receive a button opening the pre-filled Vault form in Home Assistant.
+  - **Domain-Pinned Blind Chromium Fill (`vault-fill` / `vault-list`):** `agy` never sees passwords, PINs, or `bws_access_token`. When logging into a site in a Chromium add-on over Chrome DevTools Protocol (CDP), `agy` calls `vault-fill --secret login/<slug> --submit`. The privileged broker verifies the live tab's origin against the secret's pinned domains and checks that password targets are real `<input type="password">` elements before injecting credentials directly via CDP.
   - **Non-Root `agy` OS Isolation:** Inside the container, `agy` subprocesses and the Web UI terminal drop privileges to a dedicated non-root `agy` user (`uid 1000`), while `/data/options.json` (`0600`), `/usr/local/bin/bws` (`0700`), and the bridge/broker process stay `root`-only — so even in `turbo` mode, `agy` physically cannot read your Bitwarden or Telegram tokens.
 - **Telegram Bot API 10.5 AI Agents:**
   - **Live Streaming Drafts & Native Stop:** Decoupled non-blocking flusher streams partial replies in real time via `sendRichMessageDraft` / `sendMessageDraft` with `<tg-thinking>` tool progress, 4s elapsed-time heartbeat + live `typing…` indicator (reappearing quickly if you exit & reopen Telegram; or switch `streaming_mode: edit` for a 100% server-persisted bubble), and a native **Stop** button (`stopped_message_generation`, preserving conversation context).
@@ -110,6 +112,7 @@ Run **Google Antigravity CLI (`agy`)** directly on **64-bit Home Assistant OS** 
 | `bws_project_id` | `""` | Bitwarden Secrets Manager **Project UUID** (not Organization ID) where logins are stored |
 | `bws_server_url` | `""` | Optional Bitwarden server override (leave blank for US `bitwarden.com`; set EU or self-hosted server URL if needed) |
 | `chromium_cdp_url` | `""` | Optional Chromium Chrome DevTools Protocol endpoint (e.g. `http://localhost:9222` or your Chromium add-on's Docker hostname on port `9222`) for domain-pinned blind credential auto-fill via `vault-fill` |
+| `chromium_addon_slug` | `""` | Optional Chromium HA add-on slug or Ingress URL override for the one-tap **🌐 Open Chromium** handoff button (auto-derived from `chromium_cdp_url` when blank) |
 
 ## Telegram Commands
 
@@ -120,7 +123,8 @@ Run **Google Antigravity CLI (`agy`)** directly on **64-bit Home Assistant OS** 
 - `/topic <name>` — Create a private-chat or forum topic (`/topic rename <name>`, `/topic delete`)
 - `/model [preset|slug]` — View or switch models with interactive buttons (`fast`, `balanced`, `smart`, `deep`, `max`, `orchestrator`) *(ephemeral in groups)*
 - `/effort [low|medium|high|xhigh|default]` — Adjust reasoning effort with interactive buttons *(ephemeral in groups)*
-- `/vault [list | <name> [domain]]` *(or `/savepass`)* — Open the Home Assistant Ingress Secure Vault UI to save logins straight into Bitwarden Secrets Manager, or list saved keys & pinned domains *(private DM only)*
+- `/vault [list | otp [domain] | <name> [domain]]` *(or `/savepass`)* — Open the Home Assistant Ingress Secure Vault UI to save logins/PINs straight into Bitwarden, blind-inject a one-time SMS/email code into Chromium, or list saved keys & pinned domains *(private DM only)*
+- `/browser` — List open Chromium tab origins and get a one-tap **🌐 Open Chromium** HA Ingress link for manual CAPTCHAs/approvals *(private DM only)*
 - `/fast <prompt>` / `/deep <prompt>` — Run a one-shot turn on a fast or high-reasoning tier without changing your session default
 - `/compact [focus]` — Compact long conversation context to keep latency low
 - `/memory [search <q> | topics | sync | dream]` — Inspect, search, sync, or consolidate persistent memory *(ephemeral in groups)*
