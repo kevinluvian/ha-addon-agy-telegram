@@ -79,10 +79,67 @@ _SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("aws_access_key", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
     ("openai_api_key", re.compile(r"\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{20,}\b")),
     ("google_api_key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
+    ("bitwarden_bws_token", re.compile(r"\b0\.[0-9a-fA-F-]{36}\.[A-Za-z0-9+/=_-]{16,}:[A-Za-z0-9+/=_-]{16,}\b")),
     ("private_key_block", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----")),
 ]
 
 _CONFLICT_MARKER_RE = re.compile(r"^(?:<<<<<<<|=======|>>>>>>>)(?:\s|$)", re.MULTILINE)
+
+
+def resolve_agy_ugid() -> tuple[int, int] | None:
+    """
+    Resolve `(uid, gid)` for non-root `agy` subprocess privilege drop.
+    Active only when the bridge runs as root (`euid == 0`) and `AGY_RUN_AS_USER` is set.
+    """
+    run_as = os.environ.get("AGY_RUN_AS_USER", "").strip()
+    if not run_as:
+        return None
+    if not hasattr(os, "geteuid") or os.geteuid() != 0:
+        return None
+    try:
+        import pwd
+
+        pw = pwd.getpwnam(run_as)
+        if pw.pw_uid == 0:
+            return None
+        return (pw.pw_uid, pw.pw_gid)
+    except Exception:
+        return None
+
+
+def agy_subprocess_user_kwargs() -> dict[str, Any]:
+    """Return `user`/`group`/`extra_groups` kwargs for asyncio.create_subprocess_exec when root."""
+    ugid = resolve_agy_ugid()
+    if ugid is None:
+        return {}
+    uid, gid = ugid
+    return {"user": uid, "group": gid, "extra_groups": []}
+
+
+def chown_for_agy(path: Path, *, recursive: bool = False) -> None:
+    """Ensure files created by the root bridge inside agy's workspace remain owned by agy."""
+    ugid = resolve_agy_ugid()
+    if ugid is None:
+        return
+    uid, gid = ugid
+    try:
+        if not path.exists():
+            return
+        os.chown(path, uid, gid)
+        if recursive and path.is_dir():
+            for root, dirs, files in os.walk(path):
+                for d in dirs:
+                    try:
+                        os.chown(os.path.join(root, d), uid, gid)
+                    except OSError:
+                        pass
+                for f in files:
+                    try:
+                        os.chown(os.path.join(root, f), uid, gid)
+                    except OSError:
+                        pass
+    except OSError:
+        pass
 
 
 def scan_for_secrets(text: str, extra_secrets: list[str] | None = None) -> list[str]:
@@ -127,6 +184,9 @@ def _atomic_write_text(path: Path, content: str, mode: int | None = None) -> Non
             os.fsync(fh.fileno())
         if mode is not None:
             os.chmod(tmp_path, mode)
+        else:
+            # Memory/workspace files written by root bridge should stay editable by non-root agy
+            chown_for_agy(tmp_path)
         os.replace(tmp_path, path)
     except BaseException:
         try:
@@ -491,7 +551,7 @@ class MemoryManager:
     ) -> subprocess.CompletedProcess[str]:
         target_cwd = str(cwd or self.memory_dir)
         proc = subprocess.run(
-            ["git", *args],
+            ["git", "-c", f"safe.directory={target_cwd}", *args],
             cwd=target_cwd,
             env=self._git_env(),
             capture_output=True,
@@ -499,6 +559,8 @@ class MemoryManager:
             timeout=timeout,
             check=False,
         )
+        if args and args[0] in ("init", "clone", "pull", "rebase", "merge", "checkout", "reset", "commit", "add"):
+            chown_for_agy(Path(target_cwd), recursive=True)
         if check and proc.returncode != 0:
             err = _sanitize_text((proc.stderr or proc.stdout or "").strip(), self._extra_secrets)
             raise RuntimeError(f"git {' '.join(args)} failed (rc={proc.returncode}): {err}")
@@ -1364,8 +1426,14 @@ class MemoryManager:
     @staticmethod
     def _agy_env() -> dict[str, str]:
         env = os.environ.copy()
-        env.pop("TELEGRAM_BOT_TOKEN", None)
-        env.pop("MEMORY_SYNC_TOKEN", None)
+        for key in (
+            "TELEGRAM_BOT_TOKEN",
+            "MEMORY_SYNC_TOKEN",
+            "BWS_ACCESS_TOKEN",
+            "BWS_PROJECT_ID",
+            "BWS_SERVER_URL",
+        ):
+            env.pop(key, None)
         return env
 
     def _dream_mode_args(self) -> list[str]:
@@ -1379,6 +1447,7 @@ class MemoryManager:
     async def run_dream_now(self, agy_bin: str, workdir: str, timeout_sec: int = 180) -> str:
         """Run standalone one-shot `agy -p` memory consolidation keeping CORE.md <= 3000 bytes."""
         self._ensure_scaffold_files()
+        chown_for_agy(self.memory_dir, recursive=True)
         # Mark attempt date up front so a failing dream never loops every 10 min for an entire hour
         self._last_dream_date = datetime.now().strftime("%Y-%m-%d")
 
@@ -1407,6 +1476,7 @@ class MemoryManager:
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                **agy_subprocess_user_kwargs(),
             )
             try:
                 stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout_sec)
@@ -1458,6 +1528,7 @@ class MemoryManager:
                     stdin=asyncio.subprocess.DEVNULL,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
+                    **agy_subprocess_user_kwargs(),
                 )
                 try:
                     await asyncio.wait_for(proc.communicate(), timeout=120)

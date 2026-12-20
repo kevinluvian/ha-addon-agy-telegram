@@ -1338,3 +1338,62 @@ def matches_wake_word(
     return None
 
 
+# ---------------------------------------------------------------------------
+# Vault credential request directives: [[request_credential: slug | Label | domains]]
+# ---------------------------------------------------------------------------
+
+_VAULT_REQUEST_RE = re.compile(
+    r"\[\[\s*request_credential\s*:\s*([^\]]+?)\s*\]\]",
+    re.IGNORECASE,
+)
+_VAULT_REQUEST_PARTIAL_TAIL_RE = re.compile(
+    r"\[\[\s*request_credential\b[^\]]*\Z",
+    re.IGNORECASE,
+)
+
+
+def extract_vault_requests(markdown: str) -> tuple[str, list[tuple[str, str, list[str]]]]:
+    """
+    Extract `[[request_credential: slug | Label | domain1, domain2]]` directives
+    outside fenced code blocks.
+
+    Returns `(cleaned_markdown, requests)` where each entry is `(slug, label, domains)`.
+    """
+    if not markdown:
+        return ("", [])
+    requests: list[tuple[str, str, list[str]]] = []
+    out_parts: list[str] = []
+
+    for is_fence, seg in _split_fenced_segments(markdown):
+        if is_fence:
+            out_parts.append(seg)
+            continue
+
+        def _replace(m: re.Match[str]) -> str:
+            body = m.group(1).strip()
+            parts = [p.strip() for p in body.split("|")]
+            slug = parts[0] if len(parts) >= 1 else ""
+            label = parts[1] if len(parts) >= 2 and parts[1] else slug
+            dom_raw = parts[2] if len(parts) >= 3 else ""
+            domains = [d.strip() for d in re.split(r"[,\s;]+", dom_raw) if d.strip()]
+            if slug or label:
+                requests.append((slug, label, domains))
+            return ""
+
+        out_parts.append(_VAULT_REQUEST_RE.sub(_replace, seg))
+
+    cleaned = "".join(out_parts)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    return (cleaned, requests)
+
+
+def strip_vault_request_tags(markdown: str) -> str:
+    """Strip completed and in-flight `[[request_credential:...]]` tags for streaming previews."""
+    if not markdown:
+        return ""
+    cleaned, _ = extract_vault_requests(markdown)
+    cleaned = _VAULT_REQUEST_PARTIAL_TAIL_RE.sub("", cleaned)
+    return cleaned.strip()
+
+
+

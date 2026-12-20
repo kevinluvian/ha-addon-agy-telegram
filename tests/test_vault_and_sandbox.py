@@ -1,0 +1,811 @@
+#!/usr/bin/env python3
+"""
+Exhaustive security, zero-logging, Bitwarden Secrets Manager (`bws`), domain-pinned
+Chromium CDP blind injection, HA Ingress UI + WebSocket proxy, and non-root `agy`
+isolation tests for Antigravity Telegram Bridge v2.1.0.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import io
+import json
+import logging
+import os
+import socket
+import struct
+import sys
+import tempfile
+import textwrap
+import unittest
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from agy_telegram_bridge import bot as bot_mod
+from agy_telegram_bridge import memory_sync
+from agy_telegram_bridge import tg_format
+from agy_telegram_bridge import vault_broker
+from agy_telegram_bridge import vault_cli
+from agy_telegram_bridge import vault_ingress
+from tests.test_bot_integration import MockTelegramAPI, _make_bot, _write_fake_agy_script
+
+
+def _find_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _write_fake_bws(td: Path, db_path: Path) -> str:
+    """Create a faithful stub `bws` binary implementing secret list/create/edit/get/delete."""
+    script = td / "fake_bws"
+    script.write_text(
+        textwrap.dedent(
+            f"""\
+            #!/usr/bin/env python3
+            import json, os, sys, uuid
+            from pathlib import Path
+
+            DB = Path({str(db_path)!r})
+            if not os.environ.get("BWS_ACCESS_TOKEN"):
+                print("Error: missing BWS_ACCESS_TOKEN", file=sys.stderr)
+                sys.exit(1)
+
+            def load():
+                if DB.exists():
+                    return json.loads(DB.read_text(encoding="utf-8"))
+                return []
+
+            def save(items):
+                DB.write_text(json.dumps(items, indent=2), encoding="utf-8")
+
+            args = sys.argv[1:]
+            # Strip global options (--output json --color no)
+            cleaned = []
+            i = 0
+            while i < len(args):
+                if args[i] in ("-o", "--output", "-c", "--color", "-t", "--access-token", "-u", "--server-url"):
+                    i += 2
+                    continue
+                cleaned.append(args[i])
+                i += 1
+
+            if len(cleaned) < 2 or cleaned[0] != "secret":
+                print("unsupported command", file=sys.stderr)
+                sys.exit(2)
+
+            sub = cleaned[1]
+            rest = cleaned[2:]
+            items = load()
+
+            if sub == "list":
+                proj = rest[0] if rest else None
+                out = [it for it in items if not proj or it.get("projectId") == proj]
+                print(json.dumps(out))
+                sys.exit(0)
+
+            if sub == "get":
+                sid = rest[0]
+                for it in items:
+                    if it["id"] == sid:
+                        print(json.dumps(it))
+                        sys.exit(0)
+                print("secret not found", file=sys.stderr)
+                sys.exit(1)
+
+            if sub == "create":
+                note = ""
+                pos = []
+                j = 0
+                while j < len(rest):
+                    if rest[j] == "--note":
+                        note = rest[j + 1]
+                        j += 2
+                    else:
+                        pos.append(rest[j])
+                        j += 1
+                key, val, proj = pos[0], pos[1], pos[2]
+                obj = {{
+                    "id": str(uuid.uuid4()),
+                    "organizationId": "org-test",
+                    "projectId": proj,
+                    "key": key,
+                    "value": val,
+                    "note": note,
+                    "creationDate": "2026-12-20T00:00:00Z",
+                    "revisionDate": "2026-12-20T00:00:00Z",
+                }}
+                items.append(obj)
+                save(items)
+                print(json.dumps(obj))
+                sys.exit(0)
+
+            if sub == "edit":
+                key = val = note = None
+                pos = []
+                j = 0
+                while j < len(rest):
+                    if rest[j] == "--key":
+                        key = rest[j + 1]; j += 2
+                    elif rest[j] == "--value":
+                        val = rest[j + 1]; j += 2
+                    elif rest[j] == "--note":
+                        note = rest[j + 1]; j += 2
+                    elif rest[j] == "--project-id":
+                        j += 2
+                    else:
+                        pos.append(rest[j]); j += 1
+                sid = pos[0]
+                for it in items:
+                    if it["id"] == sid:
+                        if key is not None: it["key"] = key
+                        if val is not None: it["value"] = val
+                        if note is not None: it["note"] = note
+                        save(items)
+                        print(json.dumps(it))
+                        sys.exit(0)
+                print("secret not found", file=sys.stderr)
+                sys.exit(1)
+
+            if sub == "delete":
+                sid = rest[0]
+                items = [it for it in items if it["id"] != sid]
+                save(items)
+                print(json.dumps([{{"id": sid}}]))
+                sys.exit(0)
+
+            sys.exit(2)
+            """
+        ),
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+    return str(script)
+
+
+class _MockCdpServer:
+    """Local mock Chromium CDP server supporting /json/list + RFC 6455 page WebSocket."""
+
+    def __init__(
+        self,
+        *,
+        tab_url: str = "https://portal.example.com/login",
+        live_url: str | None = None,
+        password_input_type: str = "password",
+    ) -> None:
+        self.tab_url = tab_url
+        self.live_url = live_url if live_url is not None else tab_url
+        self.password_input_type = password_input_type
+        self.port = _find_free_port()
+        self.inserted_texts: list[str] = []
+        self.seen_hosts: list[str] = []
+        self.submitted = False
+        self._server: asyncio.AbstractServer | None = None
+
+    async def start(self) -> None:
+        self._server = await asyncio.start_server(self._handle, "127.0.0.1", self.port)
+
+    async def stop(self) -> None:
+        if self._server is not None:
+            self._server.close()
+            await self._server.wait_closed()
+            self._server = None
+
+    @staticmethod
+    async def _ws_read_frame(reader: asyncio.StreamReader) -> tuple[int, bytes]:
+        head = await reader.readexactly(2)
+        opcode = head[0] & 0x0F
+        masked = bool(head[1] & 0x80)
+        length = head[1] & 0x7F
+        if length == 126:
+            length = struct.unpack("!H", await reader.readexactly(2))[0]
+        elif length == 127:
+            length = struct.unpack("!Q", await reader.readexactly(8))[0]
+        mask = await reader.readexactly(4) if masked else b""
+        data = await reader.readexactly(length) if length else b""
+        if masked:
+            data = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+        return (opcode, data)
+
+    @staticmethod
+    async def _ws_send_text(writer: asyncio.StreamWriter, text: str) -> None:
+        payload = text.encode("utf-8")
+        n = len(payload)
+        hdr = bytearray([0x81])
+        if n < 126:
+            hdr.append(n)
+        elif n < 65536:
+            hdr.append(126)
+            hdr.extend(struct.pack("!H", n))
+        else:
+            hdr.append(127)
+            hdr.extend(struct.pack("!Q", n))
+        writer.write(bytes(hdr) + payload)
+        await writer.drain()
+
+    async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            req_line = (await reader.readline()).decode("latin-1").strip()
+            parts = req_line.split(" ", 2)
+            path = parts[1] if len(parts) >= 2 else "/"
+            headers: dict[str, str] = {}
+            while True:
+                line = await reader.readline()
+                if line in (b"\r\n", b"\n", b""):
+                    break
+                if b":" in line:
+                    k, v = line.decode("latin-1").split(":", 1)
+                    headers[k.strip().lower()] = v.strip()
+            if "host" in headers:
+                self.seen_hosts.append(headers["host"])
+
+            if path == "/json/list":
+                tabs = [
+                    {
+                        "id": "tab-1",
+                        "type": "page",
+                        "title": "Portal Login",
+                        "url": self.tab_url,
+                        "webSocketDebuggerUrl": f"ws://localhost:{self.port}/devtools/page/tab-1",
+                    }
+                ]
+                body = json.dumps(tabs).encode("utf-8")
+                writer.write(
+                    f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode()
+                    + body
+                )
+                await writer.drain()
+                return
+
+            if path.startswith("/devtools/page/") and headers.get("upgrade", "").lower() == "websocket":
+                key = headers["sec-websocket-key"]
+                accept = base64.b64encode(
+                    hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()
+                ).decode("ascii")
+                writer.write(
+                    (
+                        "HTTP/1.1 101 Switching Protocols\r\n"
+                        "Upgrade: websocket\r\n"
+                        "Connection: Upgrade\r\n"
+                        f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
+                    ).encode("ascii")
+                )
+                await writer.drain()
+
+                last_len = 0
+                while True:
+                    opcode, data = await self._ws_read_frame(reader)
+                    if opcode == 0x8:
+                        break
+                    msg = json.loads(data.decode("utf-8"))
+                    mid = msg["id"]
+                    method = msg["method"]
+                    params = msg.get("params") or {}
+
+                    if method == "Runtime.evaluate":
+                        expr = str(params.get("expression") or "")
+                        if expr == "window.location.href":
+                            val: Any = self.live_url
+                        elif "document.activeElement" in expr:
+                            val = self.password_input_type == "password"
+                        elif "__agyVaultTarget" in expr and "expectedLen" in expr:
+                            val = {"ok": last_len > 0, "len": last_len, "matched": True}
+                        elif "__agyVaultTarget" in expr:
+                            # _JS_FOCUS_FIELD
+                            if '"password"' in expr and self.password_input_type != "password":
+                                val = {
+                                    "ok": False,
+                                    "error": f'Refused: password target must be <input type="password"> (got type={self.password_input_type}).',
+                                }
+                            else:
+                                val = {"ok": True, "type": self.password_input_type}
+                        elif "button_click" in expr:
+                            self.submitted = True
+                            val = {"ok": True, "method": "button_click"}
+                        else:
+                            val = None
+                        await self._ws_send_text(
+                            writer, json.dumps({"id": mid, "result": {"result": {"value": val}}})
+                        )
+                    elif method == "Input.insertText":
+                        txt = str(params.get("text") or "")
+                        self.inserted_texts.append(txt)
+                        last_len = len(txt)
+                        await self._ws_send_text(writer, json.dumps({"id": mid, "result": {}}))
+                    else:
+                        await self._ws_send_text(writer, json.dumps({"id": mid, "result": {}}))
+        except Exception:
+            pass
+        finally:
+            try:
+                writer.close()
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+
+class TestDomainPinningTotpAndDirectives(unittest.TestCase):
+    def test_domain_pinning_anti_phishing(self) -> None:
+        allow = vault_broker.normalize_domains("https://portal.example.com/login, example.org, 192.168.1.50:8443, *.bad.com")
+        self.assertEqual(allow, ["portal.example.com", "example.org", "192.168.1.50:8443"])
+
+        # Allowed exact & subdomain matches
+        self.assertTrue(vault_broker.is_url_allowed_for_domains("https://portal.example.com/auth", allow))
+        self.assertTrue(vault_broker.is_url_allowed_for_domains("https://sso.portal.example.com/", allow))
+        self.assertTrue(vault_broker.is_url_allowed_for_domains("https://example.org/login", allow))
+        self.assertTrue(vault_broker.is_url_allowed_for_domains("https://192.168.1.50:8443/ui", allow))
+
+        # Hard-rejected phishing / spoof / scheme / port mismatches
+        for bad_url in (
+            "https://portal.example.com.evil.com/login",
+            "https://notexample.org/login",
+            "https://example.com/login",
+            "https://192.168.1.50:9000/ui",
+            "https://1.192.168.1.50:8443/ui",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "data:text/html,hi",
+            "",
+        ):
+            self.assertFalse(vault_broker.is_url_allowed_for_domains(bad_url, allow), f"must reject {bad_url!r}")
+        self.assertFalse(vault_broker.is_url_allowed_for_domains("https://example.org/", []))
+        self.assertFalse(vault_broker.is_url_allowed_for_domains("https://example.org/", ["*"]))
+
+    def test_secret_key_normalization_and_totp_rfc6238(self) -> None:
+        self.assertEqual(vault_broker.normalize_secret_key("Utility Portal"), "login/utility-portal")
+        self.assertEqual(vault_broker.normalize_secret_key("login/my_site"), "login/my_site")
+        with self.assertRaises(ValueError):
+            vault_broker.normalize_secret_key("///")
+
+        # RFC 6238 SHA-1 test vector ("12345678901234567890" Base32 = GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ)
+        code = vault_broker.generate_totp("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", now=59, digits=8)
+        self.assertEqual(code, "94287082")
+        code_uri = vault_broker.generate_totp(
+            "otpauth://totp/Test:user?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&digits=6&period=30",
+            now=59,
+        )
+        self.assertEqual(code_uri, "287082")
+
+    def test_vault_directive_extraction_and_stream_strip(self) -> None:
+        md = (
+            "I need your login to continue.\n"
+            "[[request_credential: utility-portal | Utility Portal | portal.example.com, sso.example.com]]\n"
+            "```text\n[[request_credential: inside-code | Ignore | evil.com]]\n```"
+        )
+        cleaned, reqs = tg_format.extract_vault_requests(md)
+        self.assertEqual(reqs, [("utility-portal", "Utility Portal", ["portal.example.com", "sso.example.com"])])
+        self.assertNotIn("utility-portal", cleaned)
+        self.assertIn("inside-code", cleaned)
+
+        partial = "Hold on\n[[request_credential: utility-por"
+        self.assertEqual(tg_format.strip_vault_request_tags(partial), "Hold on")
+
+    def test_non_root_isolation_env_and_bws_token_secret_scanner(self) -> None:
+        fake_bws_tok = "0.11111111-2222-3333-4444-555555555555." + "SYNTHETICTOKENPAYLOADAAAA:SYNTHETICSECRETBBBB"
+        self.assertIn("bitwarden_bws_token", memory_sync.scan_for_secrets(f"leak: {fake_bws_tok}"))
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "TELEGRAM_BOT_TOKEN": "12345:SYNTHETIC",
+                "BWS_ACCESS_TOKEN": fake_bws_tok,
+                "BWS_PROJECT_ID": "proj-1",
+                "BWS_SERVER_URL": "https://example.com",
+                "MEMORY_SYNC_TOKEN": "ghp_SYNTHETIC000000000000000000",
+            },
+        ):
+            bot_env = bot_mod._agy_subprocess_env()
+            mem_env = memory_sync.MemoryManager._agy_env()
+            for env in (bot_env, mem_env):
+                for key in ("TELEGRAM_BOT_TOKEN", "BWS_ACCESS_TOKEN", "BWS_PROJECT_ID", "BWS_SERVER_URL", "MEMORY_SYNC_TOKEN"):
+                    self.assertNotIn(key, env)
+
+        # Verify agy_subprocess_user_kwargs activates only when euid == 0 and AGY_RUN_AS_USER resolves
+        fake_pw = mock.Mock(pw_uid=1000, pw_gid=1000)
+        with mock.patch.dict(os.environ, {"AGY_RUN_AS_USER": "agy"}):
+            with mock.patch("os.geteuid", return_value=0), mock.patch("pwd.getpwnam", return_value=fake_pw):
+                self.assertEqual(
+                    memory_sync.agy_subprocess_user_kwargs(),
+                    {"user": 1000, "group": 1000, "extra_groups": []},
+                )
+            with mock.patch("os.geteuid", return_value=1000):
+                self.assertEqual(memory_sync.agy_subprocess_user_kwargs(), {})
+
+
+class TestVaultBrokerCdpIngressAndZeroLeak(unittest.IsolatedAsyncioTestCase):
+    async def test_canary_zero_leak_end_to_end_ingress_bws_cdp_and_telegram(self) -> None:
+        """
+        Full E2E security proof at LOG_LEVEL=DEBUG:
+        1. `agy` emits [[request_credential:...]] in DM -> bot sends HA Vault UI link button.
+        2. User submits canary credentials via HTTP POST /api/vault/save on VaultIngressServer.
+        3. Saved straight to Bitwarden (`bws`), button cleared, DM confirmed, follow-up sent to `agy`.
+        4. `vault-list` & `vault-fill --secret login/portal --totp --submit` inject blindly into
+           mock Chromium CDP over Unix socket.
+        5. ASSERT canary password, TOTP secret, and BWS token appear ZERO TIMES in logs,
+           Telegram API payloads, `agy` stdin prompts, HTTP responses, and CLI stdout!
+        """
+        canary_user = "CANARY_USER_7741@example.com"
+        canary_pass = "CANARY_PASS_9982!SuperSecret"
+        canary_totp = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+        canary_bws_tok = "0.aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.SYNTHETIC_BWS_TOKEN_123456:SYNTHETIC_KEY_789012"
+
+        log_buf = io.StringIO()
+        log_handler = logging.StreamHandler(log_buf)
+        log_handler.setLevel(logging.DEBUG)
+        root_logger = logging.getLogger()
+        old_level = root_logger.level
+        root_logger.setLevel(logging.DEBUG)
+        root_logger.addHandler(log_handler)
+
+        cdp = _MockCdpServer(tab_url="https://portal.example.com/login")
+        await cdp.start()
+
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                td_p = Path(td)
+                fake_bws = _write_fake_bws(td_p, td_p / "bws_db.json")
+                captured_prompts_file = td_p / "agy_prompts.jsonl"
+                fake_agy = _write_fake_agy_script(
+                    td_p,
+                    "fake_agy_vault.py",
+                    f"""
+                    import json, sys
+                    from pathlib import Path
+                    LOG = Path({str(captured_prompts_file)!r})
+                    print(json.dumps({{"event": "init", "conversation_id": "conv-v", "init": {{}}}}), flush=True)
+                    for line in sys.stdin:
+                        line = line.strip()
+                        if not line: continue
+                        content = json.loads(line)["message"]["content"]
+                        with LOG.open("a", encoding="utf-8") as fh:
+                            fh.write(json.dumps(content) + "\\n")
+                        if "open portal" in content.lower():
+                            resp = "Please enter your portal login:\\n[[request_credential: portal | Utility Portal | portal.example.com]]"
+                        else:
+                            resp = "Proceeding with blind login via vault-fill."
+                        print(json.dumps({{"event": "result", "result": {{"conversation_id": "conv-v", "status": "SUCCESS", "response": resp, "num_turns": 1}}}}), flush=True)
+                    """,
+                )
+
+                ingress_port = _find_free_port()
+                sock_path = str(td_p / "vault.sock")
+                bot, tg = _make_bot(
+                    td_p,
+                    {
+                        "AGY_BIN": fake_agy,
+                        "STREAMING_MODE": "off",
+                        "HA_EXTERNAL_URL": "https://example.com",
+                        "HA_ADDON_SLUG": "test_agy_bridge",
+                        "BWS_BIN": fake_bws,
+                        "BWS_ACCESS_TOKEN": canary_bws_tok,
+                        "BWS_PROJECT_ID": "proj-home-bot",
+                        "CHROMIUM_CDP_URL": f"http://127.0.0.1:{cdp.port}",
+                        "VAULT_SOCKET_PATH": sock_path,
+                        "INGRESS_PORT": str(ingress_port),
+                    },
+                )
+                await bot.bootstrap()
+
+                # 1. Trigger agent-requested credential in private DM
+                await bot.handle_message(
+                    {
+                        "message_id": 10,
+                        "chat": {"id": 100, "type": "private"},
+                        "from": {"id": 100, "first_name": "Alex"},
+                        "text": "Please open portal and download my bill",
+                    }
+                )
+                pending = bot.vault_broker.pending.list_active()
+                self.assertEqual(len(pending), 1)
+                req_id = pending[0]["request_id"]
+                self.assertEqual(pending[0]["key"], "login/portal")
+
+                # Verify Telegram button points to HA Ingress Vault UI
+                vault_msgs = [
+                    p for m, p in tg.calls
+                    if m == "sendFormattedText" and p.get("reply_markup")
+                ]
+                self.assertTrue(
+                    any(
+                        "https://example.com/hassio/ingress/test_agy_bridge"
+                        in json.dumps(p["reply_markup"])
+                        for p in vault_msgs
+                    )
+                )
+
+                # 2. Submit credentials directly to HA Ingress HTTP server (POST /api/vault/save)
+                reader, writer = await asyncio.open_connection("127.0.0.1", ingress_port)
+                body_b = json.dumps(
+                    {
+                        "request_id": req_id,
+                        "key": "login/portal",
+                        "label": "Utility Portal",
+                        "domains": "portal.example.com",
+                        "username": canary_user,
+                        "password": canary_pass,
+                        "totp_secret": canary_totp,
+                    }
+                ).encode("utf-8")
+                writer.write(
+                    (
+                        "POST /api/vault/save HTTP/1.1\r\n"
+                        f"Host: 127.0.0.1:{ingress_port}\r\n"
+                        "Content-Type: application/json\r\n"
+                        f"Content-Length: {len(body_b)}\r\n"
+                        "Connection: close\r\n\r\n"
+                    ).encode("ascii")
+                    + body_b
+                )
+                await writer.drain()
+                raw_http = (await reader.read()).decode("utf-8")
+                writer.close()
+                await writer.wait_closed()
+
+                self.assertIn("200 OK", raw_http)
+                self.assertIn("Cache-Control: no-store", raw_http)
+                resp_json = json.loads(raw_http.split("\r\n\r\n", 1)[1])
+                self.assertTrue(resp_json["ok"])
+                self.assertEqual(resp_json["key"], "login/portal")
+                self.assertTrue(resp_json["has_totp"])
+                self.assertNotIn(canary_pass, raw_http)
+                self.assertNotIn(canary_totp, raw_http)
+
+                # Wait briefly for post-save follow-up turn to finish
+                await asyncio.sleep(0.25)
+
+                # 3. Call unprivileged `vault-list` and `vault-fill` CLI over Unix socket
+                list_resp = await asyncio.to_thread(
+                    vault_cli._send_broker_request, {"action": "list"}, sock_path
+                )
+                self.assertTrue(list_resp["ok"])
+                self.assertEqual(len(list_resp["secrets"]), 1)
+                self.assertEqual(list_resp["secrets"][0]["key"], "login/portal")
+                self.assertNotIn("value", list_resp["secrets"][0])
+                self.assertNotIn(canary_pass, json.dumps(list_resp))
+
+                fill_resp = await asyncio.to_thread(
+                    vault_cli._send_broker_request,
+                    {"action": "fill", "secret": "login/portal", "fill_totp": True, "submit": True},
+                    sock_path,
+                )
+                self.assertTrue(fill_resp["ok"])
+                self.assertEqual(fill_resp["origin"], "https://portal.example.com")
+                self.assertEqual(fill_resp["filled"], ["username", "password", "totp"])
+                self.assertTrue(fill_resp["submitted"])
+                self.assertTrue(cdp.submitted)
+                # Confirm Chromium received exact credentials + 6-digit TOTP and localhost Host header
+                self.assertEqual(cdp.inserted_texts[0], canary_user)
+                self.assertEqual(cdp.inserted_texts[1], canary_pass)
+                self.assertRegex(cdp.inserted_texts[2], r"^\d{6}$")
+                self.assertTrue(all(h.startswith("localhost:") for h in cdp.seen_hosts))
+
+                # 4. Restricted Unix socket rejects raw reads and deletes
+                bad_del = await asyncio.to_thread(
+                    vault_cli._send_broker_request, {"action": "delete", "id": "x"}, sock_path
+                )
+                self.assertFalse(bad_del["ok"])
+
+                # 5. Upsert updates existing Bitwarden entry without duplicates
+                upd_meta = await bot.vault_broker.save_from_ui(
+                    key="login/portal",
+                    label="Utility Portal v2",
+                    domains="portal.example.com",
+                    username=canary_user,
+                    password=canary_pass,
+                )
+                self.assertTrue(upd_meta["updated"])
+                self.assertEqual(len(await bot.bws_client.list_metadata()), 1)
+
+                # 6. Group `/vault` and group `[[request_credential:...]]` are strictly blocked
+                await bot.handle_message(
+                    {
+                        "message_id": 20,
+                        "chat": {"id": -5001, "type": "supergroup"},
+                        "from": {"id": 100, "first_name": "Alex"},
+                        "text": "/vault portal",
+                    }
+                )
+                self.assertEqual(bot.vault_broker.pending.list_active(), [])
+
+                # 7. HARD ZERO-LEAK CANARY ASSERTIONS across ALL surfaces!
+                all_logs = log_buf.getvalue()
+                all_tg = json.dumps(tg.calls, default=str)
+                all_prompts = captured_prompts_file.read_text(encoding="utf-8") if captured_prompts_file.exists() else ""
+                all_cli_out = json.dumps([list_resp, fill_resp])
+                for secret_val in (canary_pass, canary_totp, canary_bws_tok):
+                    self.assertNotIn(secret_val, all_logs, "CANARY LEAKED IN LOGS!")
+                    self.assertNotIn(secret_val, all_tg, "CANARY LEAKED IN TELEGRAM API CALLS!")
+                    self.assertNotIn(secret_val, all_prompts, "CANARY LEAKED IN AGY PROMPTS!")
+                    self.assertNotIn(secret_val, all_cli_out, "CANARY LEAKED IN CLI OUTPUT!")
+
+                await bot.shutdown()
+        finally:
+            await cdp.stop()
+            root_logger.removeHandler(log_handler)
+            root_logger.setLevel(old_level)
+
+    async def test_cdp_anti_phishing_redirect_race_and_non_password_field_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            fake_bws = _write_fake_bws(td_p, td_p / "bws.json")
+            bws = vault_broker.BwsClient(
+                access_token="0.11111111-2222-3333-4444-555555555555.SYNTHETIC_TOK_AAAA:SYNTHETIC_KEY_BBBB",
+                project_id="proj-1",
+                bws_bin=fake_bws,
+            )
+            await bws.upsert_login(
+                key="login/bank",
+                label="Portal",
+                domains=["portal.example.com"],
+                username="alex",
+                password="CANARY_NEVER_FILL_ON_EVIL",
+            )
+
+            # 1. Phishing domain lookalike rejected
+            cdp_phish = _MockCdpServer(tab_url="https://portal.example.com.evil.com/login")
+            await cdp_phish.start()
+            try:
+                broker = vault_broker.VaultBroker(
+                    bws=bws,
+                    cdp=vault_broker.CdpCredentialInjector(f"http://127.0.0.1:{cdp_phish.port}"),
+                )
+                res = await broker.handle_broker_request({"action": "fill", "secret": "login/bank"})
+                self.assertFalse(res["ok"])
+                self.assertIn("Domain pinning mismatch", res["error"])
+                self.assertEqual(cdp_phish.inserted_texts, [])
+            finally:
+                await cdp_phish.stop()
+
+            # 2. Live redirect race rejected before filling
+            cdp_race = _MockCdpServer(
+                tab_url="https://portal.example.com/login",
+                live_url="https://attacker.example.net/steal",
+            )
+            await cdp_race.start()
+            try:
+                broker = vault_broker.VaultBroker(
+                    bws=bws,
+                    cdp=vault_broker.CdpCredentialInjector(f"http://127.0.0.1:{cdp_race.port}"),
+                )
+                res = await broker.handle_broker_request({"action": "fill", "secret": "login/bank"})
+                self.assertFalse(res["ok"])
+                self.assertIn("Domain pinning mismatch", res["error"])
+                self.assertEqual(cdp_race.inserted_texts, [])
+            finally:
+                await cdp_race.stop()
+
+            # 3. Non-password <input type="text"> target refused for password
+            cdp_txt = _MockCdpServer(
+                tab_url="https://portal.example.com/login",
+                password_input_type="text",
+            )
+            await cdp_txt.start()
+            try:
+                broker = vault_broker.VaultBroker(
+                    bws=bws,
+                    cdp=vault_broker.CdpCredentialInjector(f"http://127.0.0.1:{cdp_txt.port}"),
+                )
+                res = await broker.handle_broker_request(
+                    {"action": "fill", "secret": "login/bank", "fill_username": False}
+                )
+                self.assertFalse(res["ok"])
+                self.assertIn('type="password"', res["error"])
+                self.assertEqual(cdp_txt.inserted_texts, [])
+            finally:
+                await cdp_txt.stop()
+
+    async def test_ingress_csrf_and_ttyd_http_websocket_proxy(self) -> None:
+        """Verify VaultIngressServer blocks cross-site POSTs and transparently proxies ttyd HTTP + WebSocket."""
+        ttyd_port = _find_free_port()
+        ingress_port = _find_free_port()
+        seen_paths: list[str] = []
+
+        async def _mock_ttyd(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            try:
+                req = (await reader.readline()).decode("latin-1").strip()
+                path = req.split(" ")[1]
+                seen_paths.append(path)
+                hdrs: dict[str, str] = {}
+                while True:
+                    ln = await reader.readline()
+                    if ln in (b"\r\n", b"\n", b""):
+                        break
+                    if b":" in ln:
+                        k, v = ln.decode("latin-1").split(":", 1)
+                        hdrs[k.strip().lower()] = v.strip()
+                if hdrs.get("upgrade", "").lower() == "websocket":
+                    key = hdrs["sec-websocket-key"]
+                    acc = base64.b64encode(
+                        hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()
+                    ).decode("ascii")
+                    writer.write(
+                        f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {acc}\r\n\r\n".encode()
+                    )
+                    await writer.drain()
+                    # Echo one raw WebSocket frame payload back
+                    op, data = await _MockCdpServer._ws_read_frame(reader)
+                    if op == 0x1:
+                        await _MockCdpServer._ws_send_text(writer, "ECHO:" + data.decode("utf-8"))
+                else:
+                    body = f"UPSTREAM:{path}".encode("utf-8")
+                    writer.write(
+                        f"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode()
+                        + body
+                    )
+                    await writer.drain()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        ttyd_srv = await asyncio.start_server(_mock_ttyd, "127.0.0.1", ttyd_port)
+        broker = vault_broker.VaultBroker(
+            bws=vault_broker.BwsClient(),
+            cdp=vault_broker.CdpCredentialInjector(""),
+        )
+        ingress = vault_ingress.VaultIngressServer(
+            broker,
+            listen_host="127.0.0.1",
+            listen_port=ingress_port,
+            ttyd_host="127.0.0.1",
+            ttyd_port=ttyd_port,
+        )
+        await ingress.start()
+
+        try:
+            # 1. Cross-site POST blocked with 403
+            r, w = await asyncio.open_connection("127.0.0.1", ingress_port)
+            w.write(
+                (
+                    "POST /api/vault/save HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{ingress_port}\r\n"
+                    "Sec-Fetch-Site: cross-site\r\n"
+                    "Content-Length: 2\r\nConnection: close\r\n\r\n{}"
+                ).encode()
+            )
+            await w.drain()
+            resp_403 = (await r.read()).decode("utf-8")
+            w.close()
+            await w.wait_closed()
+            self.assertIn("403 Forbidden", resp_403)
+
+            # 2. GET /terminal redirects to ./terminal/
+            r, w = await asyncio.open_connection("127.0.0.1", ingress_port)
+            w.write(f"GET /terminal HTTP/1.1\r\nHost: 127.0.0.1:{ingress_port}\r\nConnection: close\r\n\r\n".encode())
+            await w.drain()
+            resp_302 = (await r.read()).decode("utf-8")
+            w.close()
+            await w.wait_closed()
+            self.assertIn("302 Found", resp_302)
+            self.assertIn("Location: ./terminal/", resp_302)
+
+            # 3. GET /terminal/token proxies to upstream /token
+            r, w = await asyncio.open_connection("127.0.0.1", ingress_port)
+            w.write(f"GET /terminal/token HTTP/1.1\r\nHost: 127.0.0.1:{ingress_port}\r\nConnection: close\r\n\r\n".encode())
+            await w.drain()
+            resp_tok = (await r.read()).decode("utf-8")
+            w.close()
+            await w.wait_closed()
+            self.assertIn("UPSTREAM:/token", resp_tok)
+
+            # 4. WebSocket /terminal/ws proxies bidirectionally to upstream /ws
+            ws = await vault_broker._MinimalWebSocket.connect(f"ws://127.0.0.1:{ingress_port}/terminal/ws")
+            await ws.send_text("hello-ttyd")
+            echoed = await ws.recv_text()
+            await ws.close()
+            self.assertEqual(echoed, "ECHO:hello-ttyd")
+            self.assertIn("/ws", seen_paths)
+        finally:
+            await ingress.stop()
+            ttyd_srv.close()
+            await ttyd_srv.wait_closed()
+
+
+if __name__ == "__main__":
+    unittest.main()

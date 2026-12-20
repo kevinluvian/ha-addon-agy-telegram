@@ -35,13 +35,21 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 try:
-    from .memory_sync import MemoryManager, SessionStateStore, scan_for_secrets
+    from .memory_sync import (
+        MemoryManager,
+        SessionStateStore,
+        agy_subprocess_user_kwargs,
+        chown_for_agy,
+        resolve_agy_ugid,
+        scan_for_secrets,
+    )
     from .tg_api import TelegramAPI, TelegramAPIError
     from .tg_format import (
         RECOMMENDED_PROCESSING_EMOJIS,
         TELEGRAM_RICH_MAX_LEN,
         TELEGRAM_TEXT_MAX_LEN,
         extract_outbound_media,
+        extract_vault_requests,
         flatten_rich_message,
         markdown_to_telegram_html,
         matches_wake_word,
@@ -53,17 +61,34 @@ try:
         sanitize_rich_markdown,
         split_markdown_chunks,
         strip_outbound_media_tags,
+        strip_vault_request_tags,
         truncate_utf16,
         utf16_len,
     )
+    from .vault_broker import (
+        BwsClient,
+        CdpCredentialInjector,
+        PendingCredentialRequest,
+        PendingRequestStore,
+        VaultBroker,
+    )
+    from .vault_ingress import VaultIngressServer
 except ImportError:
-    from memory_sync import MemoryManager, SessionStateStore, scan_for_secrets  # type: ignore[no-redef]
+    from memory_sync import (  # type: ignore[no-redef]
+        MemoryManager,
+        SessionStateStore,
+        agy_subprocess_user_kwargs,
+        chown_for_agy,
+        resolve_agy_ugid,
+        scan_for_secrets,
+    )
     from tg_api import TelegramAPI, TelegramAPIError  # type: ignore[no-redef]
     from tg_format import (  # type: ignore[no-redef]
         RECOMMENDED_PROCESSING_EMOJIS,
         TELEGRAM_RICH_MAX_LEN,
         TELEGRAM_TEXT_MAX_LEN,
         extract_outbound_media,
+        extract_vault_requests,
         flatten_rich_message,
         markdown_to_telegram_html,
         matches_wake_word,
@@ -75,9 +100,18 @@ except ImportError:
         sanitize_rich_markdown,
         split_markdown_chunks,
         strip_outbound_media_tags,
+        strip_vault_request_tags,
         truncate_utf16,
         utf16_len,
     )
+    from vault_broker import (  # type: ignore[no-redef]
+        BwsClient,
+        CdpCredentialInjector,
+        PendingCredentialRequest,
+        PendingRequestStore,
+        VaultBroker,
+    )
+    from vault_ingress import VaultIngressServer  # type: ignore[no-redef]
 
 logging.basicConfig(
     level=os.environ.get("LOG_LEVEL", "INFO").upper(),
@@ -129,6 +163,8 @@ KNOWN_COMMANDS: frozenset[str] = frozenset(
         "fast",
         "deep",
         "compact",
+        "vault",
+        "savepass",
     }
 )
 
@@ -349,6 +385,9 @@ def _format_duration_ms(ms: float | None) -> str:
 _SENSITIVE_SUBPROCESS_ENV_KEYS: tuple[str, ...] = (
     "TELEGRAM_BOT_TOKEN",
     "MEMORY_SYNC_TOKEN",
+    "BWS_ACCESS_TOKEN",
+    "BWS_PROJECT_ID",
+    "BWS_SERVER_URL",
 )
 _SUPERVISOR_ENV_KEYS: tuple[str, ...] = (
     "SUPERVISOR_TOKEN",
@@ -416,13 +455,17 @@ class AgySession:
     async def start(self) -> None:
         if self.alive:
             return
-        Path(self.workdir).mkdir(parents=True, exist_ok=True)
+        workdir_path = Path(self.workdir)
+        workdir_path.mkdir(parents=True, exist_ok=True)
+        chown_for_agy(workdir_path)
         cmd = self.cmd_builder(self.conversation_id)
         self._spawned_with_resume = bool(self.conversation_id)
+        user_kw = agy_subprocess_user_kwargs()
         log.info(
-            "Starting agy session key=%s resume=%s: %s",
+            "Starting agy session key=%s resume=%s uid=%s: %s",
             self.session_key,
             self._spawned_with_resume,
+            user_kw.get("user", "inherit"),
             " ".join(cmd),
         )
         self.proc = await asyncio.create_subprocess_exec(
@@ -433,6 +476,7 @@ class AgySession:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             limit=10 * 1024 * 1024,  # 10 MiB NDJSON line buffer
+            **user_kw,
         )
         self.last_active_ts = time.time()
         self._stderr_task = asyncio.create_task(self._drain_stderr())
@@ -1051,7 +1095,7 @@ class StreamResponder:
 
     def _render_rich_draft_html(self) -> str:
         thinking = self._render_thinking_html()
-        partial = strip_outbound_media_tags(self.current_text)
+        partial = strip_vault_request_tags(strip_outbound_media_tags(self.current_text))
         if not partial:
             return thinking
         # Fence-safe & UTF-16-safe tail preview well below 32768 limit
@@ -1076,7 +1120,9 @@ class StreamResponder:
         return "\n".join(parts)
 
     def _render_plain_draft_text(self) -> str:
-        partial = sanitize_file_links(strip_outbound_media_tags(self.current_text)).strip()
+        partial = sanitize_file_links(
+            strip_vault_request_tags(strip_outbound_media_tags(self.current_text))
+        ).strip()
         if not partial:
             suffix = self._elapsed_suffix()
             if self._tool_steps and self.show_tool_activity:
@@ -1451,6 +1497,20 @@ class BridgeBot:
             0.05, parse_float(os.environ.get("ALBUM_DEBOUNCE_SEC"), 1.2)
         )
 
+        # Secure Vault (Bitwarden Secrets Manager + HA Ingress UI + Chromium blind CDP fill)
+        self.ha_external_url = os.environ.get("HA_EXTERNAL_URL", "").strip().rstrip("/")
+        self.ha_addon_slug = os.environ.get("HA_ADDON_SLUG", "").strip()
+        bws_token = os.environ.get("BWS_ACCESS_TOKEN", "").strip()
+        bws_project_id = os.environ.get("BWS_PROJECT_ID", "").strip()
+        bws_server_url = os.environ.get("BWS_SERVER_URL", "").strip()
+        bws_bin = os.environ.get("BWS_BIN", "/usr/local/bin/bws").strip() or "/usr/local/bin/bws"
+        chromium_cdp_url = os.environ.get("CHROMIUM_CDP_URL", "").strip()
+        self.vault_socket_path = os.environ.get("VAULT_SOCKET_PATH", "").strip()
+        self.ingress_port = parse_int(os.environ.get("INGRESS_PORT", "0"), 0)
+        self.ttyd_internal_port = parse_int(os.environ.get("TTYD_INTERNAL_PORT", "8098"), 8098)
+
+        extra_secrets = [s for s in (token, bws_token) if s]
+
         # Persistent State & Memory
         default_state = Path(self.workdir).parent / "state.json"
         self.state_store = SessionStateStore(
@@ -1470,7 +1530,33 @@ class BridgeBot:
             dream_hour=parse_int(os.environ.get("MEMORY_DREAM_HOUR", "4"), 4),
             dream_model=os.environ.get("MEMORY_DREAM_MODEL", "gemini-4-hydrogen-medium"),
             agy_mode=self.agy_mode,
-            extra_secrets=[token] if token else None,
+            extra_secrets=extra_secrets or None,
+        )
+
+        self.bws_client = BwsClient(
+            access_token=bws_token,
+            project_id=bws_project_id,
+            server_url=bws_server_url,
+            bws_bin=bws_bin,
+        )
+        self.cdp_injector = CdpCredentialInjector(chromium_cdp_url)
+        self.vault_broker = VaultBroker(
+            bws=self.bws_client,
+            cdp=self.cdp_injector,
+            pending=PendingRequestStore(),
+            socket_path=self.vault_socket_path or "/run/agy-vault.sock",
+            on_secret_saved=self._on_vault_secret_saved,
+        )
+        self.vault_ingress: VaultIngressServer | None = (
+            VaultIngressServer(
+                self.vault_broker,
+                listen_host="0.0.0.0",
+                listen_port=self.ingress_port,
+                ttyd_host="127.0.0.1",
+                ttyd_port=self.ttyd_internal_port,
+            )
+            if self.ingress_port > 0
+            else None
         )
 
         # Runtime state
@@ -1848,8 +1934,117 @@ class BridgeBot:
         except asyncio.CancelledError:
             pass
 
+    def _discover_addon_slug_sync(self) -> str:
+        """Best-effort lookup of this HAOS add-on's installed slug via Supervisor API."""
+        sup_tok = os.environ.get("SUPERVISOR_TOKEN", "").strip()
+        if not sup_tok:
+            return ""
+        import urllib.request
+
+        req = urllib.request.Request(
+            "http://supervisor/addons/self/info",
+            headers={"Authorization": f"Bearer {sup_tok}", "Accept": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=3.0) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            slug = str(((data or {}).get("data") or {}).get("slug") or "").strip()
+            return slug
+        except Exception as exc:
+            log.debug("Supervisor self/info slug lookup skipped: %s", exc)
+            return ""
+
+    def _vault_ingress_url(self) -> str:
+        if not self.ha_external_url:
+            return ""
+        if self.ha_addon_slug:
+            return f"{self.ha_external_url}/hassio/ingress/{self.ha_addon_slug}"
+        return f"{self.ha_external_url}/hassio/dashboard"
+
+    def _vault_open_keyboard(self) -> dict[str, Any] | None:
+        url = self._vault_ingress_url()
+        if not url:
+            return None
+        return {
+            "inline_keyboard": [
+                [{"text": "🔐 Open HA Vault UI", "url": url}]
+            ]
+        }
+
+    async def _on_vault_secret_saved(
+        self, req: PendingCredentialRequest | None, meta: dict[str, Any]
+    ) -> None:
+        """Notify owner DM (and waiting agent turn, if requested) with non-secret metadata only."""
+        key = str(meta.get("key") or "")
+        label = str(meta.get("label") or key)
+        domains = ", ".join(meta.get("domains") or []) or "(none)"
+        verb = "Updated" if meta.get("updated") else "Saved"
+        chat_id = req.chat_id if req is not None else self.owner_user_id
+        thread_id = req.thread_id if req is not None else None
+
+        if req is not None and req.prompt_msg_id:
+            try:
+                await self.tg.call(
+                    "editMessageReplyMarkup",
+                    {
+                        "chat_id": chat_id,
+                        "message_id": req.prompt_msg_id,
+                        "reply_markup": {"inline_keyboard": []},
+                    },
+                    timeout=10.0,
+                )
+            except Exception:
+                pass
+
+        try:
+            await self.tg.send_formatted_text(
+                chat_id,
+                f"🔐 {verb} **{label}** (`{key}`) for `{domains}` straight to Bitwarden.",
+                rich_mode="off",
+                message_thread_id=thread_id or None,
+            )
+        except Exception as exc:
+            log.warning("Failed sending vault confirmation DM: %s", exc)
+
+        if req is not None and req.notify_agent:
+            sess_key = self._session_key(chat_id, thread_id)
+            followup = (
+                f'[Vault confirmation: Owner saved Bitwarden credential "{key}" ("{label}") '
+                f"for allowed domain(s): {domains}. Passwords are never visible to you — "
+                f"use `vault-fill --secret {key} --submit` on the matching Chromium tab to proceed.]"
+            )
+            asyncio.create_task(
+                self._run_turn_and_drain_queue(
+                    sess_key=sess_key,
+                    chat_id=chat_id,
+                    chat_type="private",
+                    chat_title="",
+                    thread_id=thread_id or 0,
+                    msg_id=None,
+                    sender_id=self.owner_user_id,
+                    sender_name=self.owner_name or "Owner",
+                    prompt_text=followup,
+                    business_connection_id=None,
+                )
+            )
+
     async def bootstrap(self) -> None:
-        """Initialize memory, inspect BotFullInfo (with retries), configure Bot API 10.5 settings & commands."""
+        """Initialize memory, vault broker/ingress, BotFullInfo (with retries), and Bot API 10.5 settings."""
+        if not self.ha_addon_slug and os.environ.get("SUPERVISOR_TOKEN"):
+            self.ha_addon_slug = await asyncio.to_thread(self._discover_addon_slug_sync)
+
+        # Start privileged VaultBroker Unix socket & HA Ingress Vault/Terminal router
+        if self.vault_socket_path:
+            try:
+                await self.vault_broker.start_socket_server()
+            except Exception as exc:
+                log.warning("Failed starting VaultBroker Unix socket: %s", exc)
+        if self.vault_ingress is not None:
+            try:
+                await self.vault_ingress.start()
+            except Exception as exc:
+                log.warning("Failed starting VaultIngressServer on port %d: %s", self.ingress_port, exc)
+
         try:
             await asyncio.to_thread(self.memory.ensure_initialized)
             if self.memory.sync_enabled:
@@ -1922,6 +2117,7 @@ class BridgeBot:
             {"command": "memory", "description": "Inspect, search, sync, or dream memory"},
             {"command": "remember", "description": "Save a fact to persistent memory"},
             {"command": "forget", "description": "Remove matching facts from memory"},
+            {"command": "vault", "description": "Save or list Bitwarden logins via HA Vault UI"},
             {"command": "fast", "description": "One-shot fast query (Hydrogen Low)"},
             {"command": "deep", "description": "One-shot deep query (Neon High)"},
             {"command": "compact", "description": "Compact current conversation context"},
@@ -2278,6 +2474,9 @@ class BridgeBot:
                 safe = f"{safe}{ext}"
             dest = Path(target_workdir) / ".telegram_inbox" / str(chat_id) / f"{msg_id}_{safe}"
             await self.tg.download_file(fpath, dest, max_bytes=MAX_DOWNLOAD_BYTES)
+            chown_for_agy(dest.parent.parent)
+            chown_for_agy(dest.parent)
+            chown_for_agy(dest)
             return (dest, None)
         except Exception as exc:
             log.warning("Failed staging Telegram file %s: %s", file_id, exc)
@@ -2663,6 +2862,9 @@ class BridgeBot:
                 f"`{self.group_mode}` (words: `{words_preview}`, "
                 f"max typos: `{self.group_wake_word_max_typos}`)"
             )
+        vault_bits = "Bitwarden ready" if self.bws_client.configured else "not configured"
+        cdp_bits = "CDP ready" if self.cdp_injector.configured else "CDP off"
+        sandbox_user = os.environ.get("AGY_RUN_AS_USER", "").strip() if resolve_agy_ugid() else "inherit"
         return (
             f"**Antigravity Session Status**\n"
             f"- Alive: `{sess.alive}` (live pool: `{alive_count}/{self.max_live_sessions}`, queued: `{queued_count}`)\n"
@@ -2671,6 +2873,7 @@ class BridgeBot:
             f"- Model: `{norm_m or '(CLI default)'}` | Effort: `{norm_e or '(model default)'}`\n"
             f"- Mode: `{self.agy_mode}` | Streaming: `{self.streaming_mode}` | Rich: `{self.rich_messages}`\n"
             f"- Group: {group_info}\n"
+            f"- Vault: `{vault_bits}` | `{cdp_bits}` | agy user: `{sandbox_user}`\n"
             f"- Latency: last `{_format_duration_ms(last_ms)}` | avg `{_format_duration_ms(avg_ms)}`\n"
             f"- Memory: `{core_bytes} / 3000 B` | Sync: `{self.memory.last_sync_status}`"
         )
@@ -2721,6 +2924,7 @@ class BridgeBot:
                 "- `/topic <name|rename|delete>` — Manage chat topics\n"
                 "- `/memory [search|topics|sync|dream]` — Inspect or sync memory\n"
                 "- `/remember <fact>` / `/forget [--force] <keyword>` — Instant memory updates\n"
+                "- `/vault [list | <name> [domain]]` — Save/list Bitwarden logins via HA Vault UI *(private DM only)*\n"
                 "- `/fast <prompt>` / `/deep <prompt>` — One-shot fast or deep query\n"
                 "- `/compact [focus]` — Compact current conversation context"
             )
@@ -3120,6 +3324,129 @@ class BridgeBot:
                 sess, args, chat_id, chat_type, thread_id, msg_id, user_id, ephemeral_id, biz_id
             )
             return
+
+        if cmd in ("vault", "savepass"):
+            await self._handle_vault_command(
+                args, chat_id, chat_type, thread_id, msg_id, user_id, ephemeral_id, biz_id
+            )
+            return
+
+    async def _handle_vault_command(
+        self,
+        args: str,
+        chat_id: int,
+        chat_type: str,
+        thread_id: int,
+        msg_id: int | None,
+        user_id: int,
+        ephemeral_id: str | None,
+        biz_id: str | None,
+    ) -> None:
+        # Strictly private DM only — never allow credential workflows in groups or business chats
+        if chat_type != "private" or biz_id:
+            await self._send_command_reply(
+                chat_id,
+                chat_type,
+                user_id,
+                "🔐 `/vault` is restricted to private DMs for security.",
+                thread_id=thread_id,
+                msg_id=msg_id,
+                incoming_ephemeral_id=ephemeral_id,
+                prefer_ephemeral=True,
+                private_sensitive=True,
+                business_connection_id=biz_id,
+            )
+            return
+
+        clean_args = (args or "").strip()
+        if clean_args.lower() == "list":
+            if not self.bws_client.configured:
+                body = (
+                    "Bitwarden Secrets Manager is not configured yet.\n"
+                    "Set `bws_access_token` and `bws_project_id` in the Home Assistant add-on Configuration tab."
+                )
+            else:
+                try:
+                    items = await self.bws_client.list_metadata()
+                    if not items:
+                        body = "No login secrets stored in your Bitwarden Secrets Manager project yet."
+                    else:
+                        lines = ["**Saved Bitwarden Logins (metadata only)**"]
+                        for it in items:
+                            doms = ", ".join(it.get("domains") or []) or "(no domain pinned)"
+                            totp = " · 2FA" if it.get("has_totp") else ""
+                            lines.append(f"- `{it['key']}` — {it['label']} (`{doms}`{totp})")
+                        body = "\n".join(lines)
+                except Exception as exc:
+                    body = f"Could not list Bitwarden secrets: {exc}"
+            await self.tg.send_formatted_text(
+                chat_id,
+                body,
+                rich_mode="off",
+                message_thread_id=thread_id or None,
+                reply_parameters={"message_id": msg_id, "allow_sending_without_reply": True} if msg_id else None,
+            )
+            return
+
+        # Parse optional `<service name> [domain.com]` or `<slug> | <Label> | <domain.com>`
+        slug = ""
+        label = ""
+        domains: list[str] = []
+        if "|" in clean_args:
+            parts = [p.strip() for p in clean_args.split("|")]
+            slug = parts[0] if len(parts) >= 1 else ""
+            label = parts[1] if len(parts) >= 2 else slug
+            if len(parts) >= 3 and parts[2]:
+                domains = [d.strip() for d in re.split(r"[,\s;]+", parts[2]) if d.strip()]
+        elif clean_args:
+            toks = clean_args.split()
+            if len(toks) >= 2 and ("." in toks[-1] or ":" in toks[-1]):
+                domains = [toks[-1]]
+                label = " ".join(toks[:-1])
+            else:
+                label = clean_args
+            slug = label
+
+        req = self.vault_broker.pending.create(
+            key=slug,
+            label=label or "New Login",
+            domains=domains,
+            chat_id=chat_id,
+            thread_id=thread_id or None,
+            notify_agent=False,
+        )
+        kb = self._vault_open_keyboard()
+        if not self.bws_client.configured:
+            hint = (
+                "⚠️ Bitwarden Secrets Manager isn't configured yet — set `bws_access_token` "
+                "and `bws_project_id` in the add-on **Configuration** tab first."
+            )
+        elif kb is not None:
+            hint = (
+                "Tap the button below to open the **Home Assistant Add-on Vault UI** and enter your "
+                "username & password straight into Bitwarden Secrets Manager (never sent through Telegram or logged)."
+            )
+        else:
+            hint = (
+                "Open the add-on's **Open Web UI → 🔐 Vault** tab in Home Assistant to enter your "
+                "username & password straight into Bitwarden.\n"
+                "*(Tip: set `ha_external_url` in the add-on config to get a one-tap link button here.)*"
+            )
+
+        target_desc = f"**{req.label}**"
+        if req.domains:
+            target_desc += f" (`{', '.join(req.domains)}`)"
+        body = f"🔐 Ready to save credentials for {target_desc}.\n\n{hint}"
+        sent = await self.tg.send_formatted_text(
+            chat_id,
+            body,
+            rich_mode="off",
+            message_thread_id=thread_id or None,
+            reply_parameters={"message_id": msg_id, "allow_sending_without_reply": True} if msg_id else None,
+            reply_markup=kb,
+        )
+        if sent and sent[-1].get("message_id"):
+            self.vault_broker.pending.set_prompt_msg_id(req.request_id, int(sent[-1]["message_id"]))
 
     async def _handle_topic_command(
         self,
@@ -4004,10 +4331,12 @@ class BridgeBot:
                 )
 
                 clean_reply, media_items = extract_outbound_media(turn.text or "")
+                clean_reply, vault_requests = extract_vault_requests(clean_reply)
+                is_private_owner_dm = (chat_type == "private") and not business_connection_id
                 media_sent = 0
                 media_failures: list[str] = []
 
-                if clean_reply or not media_items:
+                if clean_reply or (not media_items and not (vault_requests and is_private_owner_dm)):
                     reply_body = clean_reply or empty_fallback
                     try:
                         await responder.finalize(reply_body, reply_parameters=reply_params)
@@ -4042,9 +4371,9 @@ class BridgeBot:
                                 retry_exc,
                             )
                 else:
-                    # Media-only reply: stop any active draft/preview before uploading files
+                    # Media-only or vault-prompt-only reply: stop any active draft/preview cleanly
                     await responder.lock_and_stop()
-                    if responder.edit_message_id is not None:
+                    if responder.edit_message_id is not None and media_items:
                         attach_note = (
                             f"Attached, {self._owner_addr()}."
                             if self._is_butler_dm(chat_type, business_connection_id=business_connection_id)
@@ -4054,6 +4383,47 @@ class BridgeBot:
                             await responder.finalize(attach_note, reply_parameters=reply_params)
                         except Exception:
                             pass
+
+                if vault_requests and is_private_owner_dm:
+                    kb = self._vault_open_keyboard()
+                    for slug, label, domains in vault_requests[:3]:
+                        req_obj = self.vault_broker.pending.create(
+                            key=slug,
+                            label=label,
+                            domains=domains,
+                            chat_id=chat_id,
+                            thread_id=thread_id or None,
+                            notify_agent=True,
+                        )
+                        dom_note = f" (`{', '.join(req_obj.domains)}`)" if req_obj.domains else ""
+                        if kb is not None:
+                            prompt_line = (
+                                f"🔐 **Secure Credential Entry Requested:** **{req_obj.label}**{dom_note}\n"
+                                "Tap below to enter your username & password straight into Bitwarden via the "
+                                "Home Assistant Vault UI (never sent through Telegram or visible to the AI)."
+                            )
+                        else:
+                            prompt_line = (
+                                f"🔐 **Secure Credential Entry Requested:** **{req_obj.label}**{dom_note}\n"
+                                "Open the add-on's **Open Web UI → 🔐 Vault** tab in Home Assistant to save "
+                                "this login straight to Bitwarden."
+                            )
+                        try:
+                            sent_v = await self.tg.send_formatted_text(
+                                chat_id,
+                                prompt_line,
+                                rich_mode="off",
+                                message_thread_id=thread_id or None,
+                                reply_parameters=None if clean_reply else reply_params,
+                                reply_markup=kb,
+                            )
+                            if sent_v and sent_v[-1].get("message_id"):
+                                self.vault_broker.pending.set_prompt_msg_id(
+                                    req_obj.request_id, int(sent_v[-1]["message_id"])
+                                )
+                            succeeded = True
+                        except Exception as v_exc:
+                            log.warning("Failed sending vault request button to chat %s: %s", chat_id, v_exc)
 
                 if media_items:
                     media_sent, media_failures = await self._deliver_outbound_media(
@@ -4926,7 +5296,7 @@ class BridgeBot:
 
     async def run(self) -> None:
         log.info(
-            "Starting Antigravity Telegram Bridge v2.0.3 (allowed_users=%s, workdir=%s, mode=%s, streaming=%s, rich=%s, group_mode=%s, wake_words=%s, wake_max_typos=%d)",
+            "Starting Antigravity Telegram Bridge v2.1.0 (allowed_users=%s, workdir=%s, mode=%s, streaming=%s, rich=%s, group_mode=%s, wake_words=%s, wake_max_typos=%d, vault=%s, cdp=%s, agy_user=%s)",
             sorted(self.allowed_users),
             self.workdir,
             self.agy_mode,
@@ -4935,6 +5305,9 @@ class BridgeBot:
             self.group_mode,
             self.group_wake_words,
             self.group_wake_word_max_typos,
+            "bws" if self.bws_client.configured else "off",
+            "ready" if self.cdp_injector.configured else "off",
+            os.environ.get("AGY_RUN_AS_USER", "").strip() if resolve_agy_ugid() else "inherit",
         )
         await self.bootstrap()
 
@@ -5017,6 +5390,9 @@ class BridgeBot:
             await asyncio.gather(*pending_tasks, return_exceptions=True)
         for sess in list(self.sessions.values()):
             await sess.close(force=True, keep_conversation_id=True)
+        if self.vault_ingress is not None:
+            await self.vault_ingress.stop()
+        await self.vault_broker.stop_socket_server()
         await self.memory.stop()
         self.tg.close()
 

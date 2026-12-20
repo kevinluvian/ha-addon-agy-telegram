@@ -110,6 +110,13 @@ export MEMORY_SYNC_INTERVAL_SEC="$(read_opt memory_sync_interval_sec "300")"
 export MEMORY_DREAM_HOUR="$(read_opt memory_dream_hour "4")"
 export MEMORY_DREAM_MODEL="$(read_opt memory_dream_model "gemini-4-hydrogen-medium")"
 
+# Secure Vault (Bitwarden Secrets Manager + HA Ingress UI + Chromium blind CDP fill)
+export HA_EXTERNAL_URL="$(read_opt ha_external_url "")"
+export BWS_ACCESS_TOKEN="$(read_opt bws_access_token "")"
+export BWS_PROJECT_ID="$(read_opt bws_project_id "")"
+export BWS_SERVER_URL="$(read_opt bws_server_url "")"
+export CHROMIUM_CDP_URL="$(read_opt chromium_cdp_url "")"
+
 # Sync or remove managed local Home Assistant skill (Audit P1 #24: remove when disabled)
 SKILL_DIR="${HOME}/.gemini/skills/home-assistant"
 if [ "${ENABLE_HA_SKILL}" = "true" ]; then
@@ -119,6 +126,14 @@ if [ "${ENABLE_HA_SKILL}" = "true" ]; then
 else
   rm -rf "${SKILL_DIR}"
   echo "[run.sh] Disabled local Home Assistant skill (removed ${SKILL_DIR})"
+fi
+
+# Sync managed Secure Vault skill (blind Bitwarden + Chromium vault-fill workflow)
+VAULT_SKILL_DIR="${HOME}/.gemini/skills/secure-vault"
+if [ -f "${APP_DIR}/vault_skill.md" ]; then
+  mkdir -p "${VAULT_SKILL_DIR}"
+  cp "${APP_DIR}/vault_skill.md" "${VAULT_SKILL_DIR}/SKILL.md"
+  echo "[run.sh] Synced Secure Vault skill to ${VAULT_SKILL_DIR}/SKILL.md"
 fi
 
 # Seed baseline memory files if absent so AGENTS.md includes never dangle before bot.py starts
@@ -223,31 +238,69 @@ ensure_manifest(workdir / ".agents" / "rules.json", "memory/.agents/rules")
 ensure_manifest(workdir / ".agents" / "skills.json", "memory/.agents/skills")
 PY
 
-# Start ttyd on port 8099 for Home Assistant Ingress ("Open Web UI")
-# -W enables writable terminal (required for ttyd >= 1.7.4)
-# -- stops ttyd option parsing so `bash -i` is not misparsed as `ttyd -i` (tsl0922/ttyd#1575 SIGSEGV)
-echo "[run.sh] Starting Web UI terminal (ttyd) on Ingress port ${TTYD_PORT}..."
-TTYD_ARGS=(-W -p "${TTYD_PORT}" -t titleFixed="Antigravity CLI")
-if [ -f "${APP_DIR}/ttyd_index.html" ]; then
-  TTYD_ARGS+=(-I "${APP_DIR}/ttyd_index.html")
+# Non-root `agy` OS isolation when running as root inside HAOS container:
+# - /data/options.json stays root-only 0600 so `agy` physically cannot read BWS/Telegram tokens
+# - /data/home (credentials, workspace, memory, MCP config) is owned by `agy:agy`
+# - state.json stays root-only 0600 (bridge internal state)
+# - Both `agy` subprocesses and `ttyd` CLI terminal drop privileges to `agy`
+TTYD_PRIV_CMD=()
+if [ "$(id -u)" = "0" ] && id -u agy >/dev/null 2>&1; then
+  if [ -f "${OPTIONS_FILE}" ]; then
+    chown root:root "${OPTIONS_FILE}" 2>/dev/null || true
+    chmod 0600 "${OPTIONS_FILE}" 2>/dev/null || true
+  fi
+  chown -R agy:agy "${HOME}" 2>/dev/null || true
+  if [ -f "${STATE_FILE}" ]; then
+    chown root:root "${STATE_FILE}" 2>/dev/null || true
+    chmod 0600 "${STATE_FILE}" 2>/dev/null || true
+  fi
+  export AGY_RUN_AS_USER="agy"
+  if command -v setpriv >/dev/null 2>&1; then
+    TTYD_PRIV_CMD=(setpriv --reuid=agy --regid=agy --init-groups --)
+  fi
+  echo "[run.sh] Enabled non-root agy isolation (options.json locked 0600 root:root; ${HOME} owned by agy:agy)"
 fi
-"${TTYD_BIN}" "${TTYD_ARGS[@]}" -- bash -i &
-TTYD_PID=$!
 
 cleanup() {
   echo "[run.sh] Shutting down..."
-  kill "${TTYD_PID}" 2>/dev/null || true
+  kill "${TTYD_PID:-}" 2>/dev/null || true
   exit 0
 }
 trap cleanup SIGTERM SIGINT
 
+# Strip bridge secrets from ttyd shell environment so Web UI terminal cannot print them
+TTYD_ENV_CMD=(env -u TELEGRAM_BOT_TOKEN -u BWS_ACCESS_TOKEN -u BWS_PROJECT_ID -u BWS_SERVER_URL -u MEMORY_SYNC_TOKEN)
+
 if [ -z "${TELEGRAM_BOT_TOKEN}" ] || [ -z "${ALLOWED_USER_IDS}" ]; then
   echo "[run.sh] TELEGRAM_BOT_TOKEN or ALLOWED_USER_IDS is empty."
   echo "[run.sh] Configure them in the Add-on Configuration tab, then restart."
-  echo "[run.sh] Web UI terminal remains open so you can run 'agy' to sign in."
+  echo "[run.sh] Web UI terminal remains open on Ingress port ${TTYD_PORT} so you can run 'agy' to sign in."
+  TTYD_ARGS=(-W -p "${TTYD_PORT}" -t titleFixed="Antigravity CLI")
+  if [ -f "${APP_DIR}/ttyd_index.html" ]; then
+    TTYD_ARGS+=(-I "${APP_DIR}/ttyd_index.html")
+  fi
+  "${TTYD_ENV_CMD[@]}" "${TTYD_PRIV_CMD[@]}" "${TTYD_BIN}" "${TTYD_ARGS[@]}" -- bash -i &
+  TTYD_PID=$!
   wait "${TTYD_PID}"
   exit 0
 fi
 
+# With bot active, VaultIngressServer listens on Ingress port (8099) serving the 2-tab
+# Secure Vault + CLI Terminal UI, while ttyd binds strictly to internal loopback (127.0.0.1:8098).
+export INGRESS_PORT="${INGRESS_PORT:-${TTYD_PORT}}"
+export TTYD_INTERNAL_PORT="${TTYD_INTERNAL_PORT:-8098}"
+if [ "${TTYD_INTERNAL_PORT}" = "${INGRESS_PORT}" ]; then
+  export TTYD_INTERNAL_PORT="$((INGRESS_PORT + 1))"
+fi
+export VAULT_SOCKET_PATH="${VAULT_SOCKET_PATH:-/run/agy-vault.sock}"
+
+echo "[run.sh] Starting internal Web UI terminal (ttyd) on 127.0.0.1:${TTYD_INTERNAL_PORT} (proxied via Ingress ${INGRESS_PORT})..."
+TTYD_ARGS=(-i 127.0.0.1 -W -p "${TTYD_INTERNAL_PORT}" -t titleFixed="Antigravity CLI")
+if [ -f "${APP_DIR}/ttyd_index.html" ]; then
+  TTYD_ARGS+=(-I "${APP_DIR}/ttyd_index.html")
+fi
+"${TTYD_ENV_CMD[@]}" "${TTYD_PRIV_CMD[@]}" "${TTYD_BIN}" "${TTYD_ARGS[@]}" -- bash -i &
+TTYD_PID=$!
+
 echo "[run.sh] Starting Antigravity Telegram Bridge (workdir=${AGY_WORKDIR}, mode=${AGY_MODE}, persona=${PERSONA_STYLE}, streaming=${STREAMING_MODE})..."
-exec python3 "${BOT_SCRIPT}"
+exec python3 -u "${BOT_SCRIPT}"

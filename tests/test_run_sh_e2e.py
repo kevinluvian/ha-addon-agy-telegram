@@ -110,7 +110,7 @@ class TestConfigYamlAndParity(unittest.TestCase):
         self.run_text = RUN_SH.read_text(encoding="utf-8")
 
     def test_config_yaml_metadata_and_shutdown_timeout(self) -> None:
-        self.assertEqual(self.cfg["version"], "2.0.3")
+        self.assertEqual(self.cfg["version"], "2.1.0")
         self.assertEqual(self.cfg["slug"], "agy_telegram_bridge")
         self.assertEqual(self.cfg["arch"], ["aarch64", "amd64"])
         self.assertTrue(self.cfg["homeassistant_api"])
@@ -123,7 +123,7 @@ class TestConfigYamlAndParity(unittest.TestCase):
         options = self.cfg["options"]
         schema = self.cfg["schema"]
         self.assertEqual(set(options.keys()), set(schema.keys()))
-        self.assertGreaterEqual(len(options), 35)
+        self.assertGreaterEqual(len(options), 40)
 
         for key, spec in schema.items():
             default = options[key]
@@ -189,6 +189,8 @@ class TestConfigYamlAndParity(unittest.TestCase):
         self.assertIn("group_wake_words", options)
         self.assertIn("group_wake_word_max_typos", options)
         self.assertIn("wake_word", schema["group_mode"])
+        for vk in ("ha_external_url", "bws_access_token", "bws_project_id", "bws_server_url", "chromium_cdp_url"):
+            self.assertIn(vk, options)
         # Ensure existing v1.0.4 agy_mode choices remain valid
         for mode in ("auto", "turbo", "accept-edits", "plan", "default"):
             self.assertIn(mode, schema["agy_mode"])
@@ -237,22 +239,27 @@ class TestDockerfileAndShellSyntax(unittest.TestCase):
         above = "\n".join(lines[:workdir_idx])
         below = "\n".join(lines[workdir_idx:])
 
-        # Keep apt, ttyd, and agy install cached above WORKDIR /app with no app COPYs
+        # Keep apt, ttyd, agy, non-root user, and bws install cached above WORKDIR /app with no app COPYs
         self.assertIn("apt-get install", above)
         self.assertIn("ttyd", above)
         self.assertIn("antigravity.google/cli/install.sh", above)
+        self.assertIn("useradd -u 1000 -g agy", above)
+        self.assertIn("chmod 0700 /usr/local/bin/bws", above)
+        self.assertIn("sha256sum -c -", above)
         self.assertNotIn("COPY ", above)
 
         # Every COPY source under WORKDIR /app must exist on disk
         copies = re.findall(r"^COPY\s+(\S+)\s+(\S+)", below, re.MULTILINE)
-        self.assertGreaterEqual(len(copies), 10)
+        self.assertGreaterEqual(len(copies), 14)
         for src, _dst in copies:
             target = ADDON_DIR / src.rstrip("/")
             self.assertTrue(target.exists(), f"Dockerfile COPY target missing: {target}")
 
-        # Verify executable bits, ha-ctl symlink, and ttyd_index build
-        self.assertIn("chmod +x /app/bot.py /app/run.sh /app/build_ttyd_index.py /app/ha_ctl.py", below)
+        # Verify executable bits, ha-ctl/vault-fill/vault-list symlinks, and ttyd_index build
+        self.assertIn("chmod +x /app/bot.py /app/run.sh /app/build_ttyd_index.py /app/ha_ctl.py /app/vault_cli.py", below)
         self.assertIn("ln -sf /app/ha_ctl.py /usr/local/bin/ha-ctl", below)
+        self.assertIn("ln -sf /app/vault_cli.py /usr/local/bin/vault-fill", below)
+        self.assertIn("ln -sf /app/vault_cli.py /usr/local/bin/vault-list", below)
         self.assertIn("python3 /app/build_ttyd_index.py /usr/local/bin/ttyd /app/ttyd_index.html", below)
         self.assertIn('CMD ["/app/run.sh"]', below)
 
@@ -678,11 +685,17 @@ class TestPersonasAndPublicPrivacy(unittest.TestCase):
         self.assertIn("--no-verify", ha_skill)
         self.assertIn("memory/topics/home.md", ha_skill)
 
-        # README & personas match v2.0.3
-        self.assertIn("v2.0.3", readme)
+        # README & personas match v2.1.0
+        self.assertIn("v2.1.0", readme)
         self.assertIn("turn_timeout_sec", readme)
         self.assertIn("group_wake_words", readme)
         self.assertIn("group_wake_word_max_typos", readme)
+        self.assertIn("bws_access_token", readme)
+        self.assertIn("chromium_cdp_url", readme)
+        vault_skill = (ADDON_DIR / "vault_skill.md").read_text(encoding="utf-8")
+        self.assertTrue(vault_skill.startswith("---\nname: secure-vault\n"))
+        self.assertIn("vault-fill", vault_skill)
+        self.assertIn("[[request_credential:", vault_skill)
         self.assertIn("[[send_photo:", butler)
         self.assertIn("[[send_photo:", neutral)
 

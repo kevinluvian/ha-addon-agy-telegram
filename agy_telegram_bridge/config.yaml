@@ -1,7 +1,7 @@
 name: "Antigravity Telegram Bridge"
-version: "2.0.3"
+version: "2.1.0"
 slug: "agy_telegram_bridge"
-description: "Google Antigravity CLI (agy) Telegram AI Agent bridge with streaming, persistent memory, and local Home Assistant control"
+description: "Google Antigravity CLI (agy) Telegram AI Agent bridge with streaming, persistent memory, Bitwarden vault, and local Home Assistant control"
 arch:
   - aarch64
   - amd64
@@ -50,6 +50,11 @@ options:
   memory_sync_interval_sec: 300
   memory_dream_hour: 4
   memory_dream_model: "gemini-4-hydrogen-medium"
+  ha_external_url: ""
+  bws_access_token: ""
+  bws_project_id: ""
+  bws_server_url: ""
+  chromium_cdp_url: ""
 schema:
   telegram_bot_token: password
   allowed_user_ids: str
@@ -86,3 +91,8 @@ schema:
   memory_sync_interval_sec: int(30,3600)
   memory_dream_hour: int(-1,23)
   memory_dream_model: str?
+  ha_external_url: str?
+  bws_access_token: password?
+  bws_project_id: str?
+  bws_server_url: str?
+  chromium_cdp_url: str?
