@@ -141,6 +141,7 @@ VAULT_UI_HTML = """<!doctype html>
       margin-top: 10px; padding: 10px 12px; border-radius: 8px; font-size: 13px; display: none;
     }
     .msg.ok { display: block; background: rgba(34, 197, 94, 0.14); border: 1px solid rgba(34, 197, 94, 0.45); color: #bbf7d0; }
+    .msg.warn { display: block; background: rgba(245, 158, 11, 0.14); border: 1px solid rgba(245, 158, 11, 0.45); color: #fde68a; }
     .msg.err { display: block; background: rgba(239, 68, 68, 0.14); border: 1px solid rgba(239, 68, 68, 0.45); color: #fecaca; }
     .hint { font-size: 12px; color: var(--muted); margin-top: 4px; line-height: 1.4; }
     .secret-row {
@@ -179,6 +180,7 @@ VAULT_UI_HTML = """<!doctype html>
               <span class="pill"><span id="dot-bws" class="dot"></span><span id="txt-bws">Checking Bitwarden…</span></span>
               <span class="pill"><span id="dot-cdp" class="dot"></span><span id="txt-cdp">Checking Chromium CDP…</span></span>
             </div>
+            <div id="bws-diag" class="msg"></div>
             <div class="zero-note">
               Zero-logging mode: credentials entered here travel over Home Assistant HTTPS straight to
               Bitwarden Secrets Manager in RAM — never stored in Telegram chat, logs, disk, or LLM context.
@@ -348,8 +350,29 @@ VAULT_UI_HTML = """<!doctype html>
           const data = await r.json();
           const bwsOk = Boolean(data.configured);
           const cdpOk = Boolean(data.cdp_configured);
-          document.getElementById("dot-bws").className = "dot " + (bwsOk ? "ok" : "warn");
-          document.getElementById("txt-bws").textContent = bwsOk ? "Bitwarden Connected" : "Set bws_access_token & bws_project_id";
+          const bwsDiag = document.getElementById("bws-diag");
+          if (data.projects_error) {
+            document.getElementById("dot-bws").className = "dot warn";
+            document.getElementById("txt-bws").textContent = "Bitwarden Auth Error";
+            bwsDiag.className = "msg err";
+            bwsDiag.textContent = data.projects_error;
+          } else if (data.project_warning) {
+            document.getElementById("dot-bws").className = "dot warn";
+            document.getElementById("txt-bws").textContent = bwsOk ? "Bitwarden Project Issue" : "Set bws_project_id";
+            bwsDiag.className = "msg warn";
+            bwsDiag.textContent = data.project_warning;
+          } else if (bwsOk) {
+            document.getElementById("dot-bws").className = "dot ok";
+            const pName = data.project_match && data.project_match.name ? ("Bitwarden: " + data.project_match.name) : "Bitwarden Connected";
+            document.getElementById("txt-bws").textContent = pName;
+            bwsDiag.className = "msg";
+            bwsDiag.textContent = "";
+          } else {
+            document.getElementById("dot-bws").className = "dot warn";
+            document.getElementById("txt-bws").textContent = "Set bws_access_token & bws_project_id";
+            bwsDiag.className = "msg";
+            bwsDiag.textContent = "";
+          }
           document.getElementById("dot-cdp").className = "dot " + (cdpOk ? "ok" : "warn");
           document.getElementById("txt-cdp").textContent = cdpOk ? "Chromium CDP Ready" : "Chromium CDP Not Configured";
           btnSave.disabled = !bwsOk;
@@ -734,7 +757,18 @@ class VaultIngressServer:
         if path == "/api/vault/status" and method == "GET":
             secrets_meta: list[dict[str, Any]] = []
             list_err = ""
-            if self.broker.bws.configured:
+            diag: dict[str, Any] = {
+                "projects": [],
+                "project_match": None,
+                "project_warning": "",
+                "projects_error": "",
+            }
+            if self.broker.bws.has_token:
+                try:
+                    diag = await self.broker.bws.diagnose_project_access()
+                except Exception as exc:
+                    diag["projects_error"] = str(exc)
+            if self.broker.bws.configured and not diag.get("projects_error"):
                 try:
                     secrets_meta = await self.broker.bws.list_metadata()
                 except Exception as exc:
@@ -746,6 +780,11 @@ class VaultIngressServer:
                     "ok": True,
                     "configured": self.broker.bws.configured,
                     "cdp_configured": self.broker.cdp.configured,
+                    "project_id": self.broker.bws.project_id,
+                    "project_match": diag.get("project_match"),
+                    "projects": diag.get("projects", []),
+                    "project_warning": diag.get("project_warning", ""),
+                    "projects_error": diag.get("projects_error", ""),
                     "pending": self.broker.pending.list_active(),
                     "secrets": secrets_meta,
                     "list_error": list_err,

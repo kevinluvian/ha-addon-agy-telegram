@@ -1500,6 +1500,7 @@ class BridgeBot:
         # Secure Vault (Bitwarden Secrets Manager + HA Ingress UI + Chromium blind CDP fill)
         self.ha_external_url = os.environ.get("HA_EXTERNAL_URL", "").strip().rstrip("/")
         self.ha_addon_slug = os.environ.get("HA_ADDON_SLUG", "").strip()
+        self.ha_ingress_panel: bool = True
         bws_token = os.environ.get("BWS_ACCESS_TOKEN", "").strip()
         bws_project_id = os.environ.get("BWS_PROJECT_ID", "").strip()
         bws_server_url = os.environ.get("BWS_SERVER_URL", "").strip()
@@ -1934,11 +1935,11 @@ class BridgeBot:
         except asyncio.CancelledError:
             pass
 
-    def _discover_addon_slug_sync(self) -> str:
-        """Best-effort lookup of this HAOS add-on's installed slug via Supervisor API."""
+    def _discover_addon_slug_sync(self) -> tuple[str, bool]:
+        """Best-effort lookup of this HAOS add-on's installed slug & sidebar panel flag via Supervisor API."""
         sup_tok = os.environ.get("SUPERVISOR_TOKEN", "").strip()
         if not sup_tok:
-            return ""
+            return ("", True)
         import urllib.request
 
         req = urllib.request.Request(
@@ -1948,18 +1949,22 @@ class BridgeBot:
         try:
             with urllib.request.urlopen(req, timeout=3.0) as resp:
                 data = json.loads(resp.read().decode("utf-8", errors="replace"))
-            slug = str(((data or {}).get("data") or {}).get("slug") or "").strip()
-            return slug
+            info = (data or {}).get("data") or {}
+            slug = str(info.get("slug") or "").strip()
+            panel = bool(info.get("ingress_panel", True))
+            return (slug, panel)
         except Exception as exc:
             log.debug("Supervisor self/info slug lookup skipped: %s", exc)
-            return ""
+            return ("", True)
 
     def _vault_ingress_url(self) -> str:
         if not self.ha_external_url:
             return ""
         if self.ha_addon_slug:
-            return f"{self.ha_external_url}/hassio/ingress/{self.ha_addon_slug}"
-        return f"{self.ha_external_url}/hassio/dashboard"
+            if getattr(self, "ha_ingress_panel", True):
+                return f"{self.ha_external_url}/{self.ha_addon_slug}"
+            return f"{self.ha_external_url}/app/{self.ha_addon_slug}/ingress"
+        return f"{self.ha_external_url}/config/apps"
 
     def _vault_open_keyboard(self) -> dict[str, Any] | None:
         url = self._vault_ingress_url()
@@ -2031,7 +2036,9 @@ class BridgeBot:
     async def bootstrap(self) -> None:
         """Initialize memory, vault broker/ingress, BotFullInfo (with retries), and Bot API 10.5 settings."""
         if not self.ha_addon_slug and os.environ.get("SUPERVISOR_TOKEN"):
-            self.ha_addon_slug = await asyncio.to_thread(self._discover_addon_slug_sync)
+            self.ha_addon_slug, self.ha_ingress_panel = await asyncio.to_thread(
+                self._discover_addon_slug_sync
+            )
 
         # Start privileged VaultBroker Unix socket & HA Ingress Vault/Terminal router
         if self.vault_socket_path:
@@ -5296,7 +5303,7 @@ class BridgeBot:
 
     async def run(self) -> None:
         log.info(
-            "Starting Antigravity Telegram Bridge v2.1.0 (allowed_users=%s, workdir=%s, mode=%s, streaming=%s, rich=%s, group_mode=%s, wake_words=%s, wake_max_typos=%d, vault=%s, cdp=%s, agy_user=%s)",
+            "Starting Antigravity Telegram Bridge v2.1.1 (allowed_users=%s, workdir=%s, mode=%s, streaming=%s, rich=%s, group_mode=%s, wake_words=%s, wake_max_typos=%d, vault=%s, cdp=%s, agy_user=%s)",
             sorted(self.allowed_users),
             self.workdir,
             self.agy_mode,

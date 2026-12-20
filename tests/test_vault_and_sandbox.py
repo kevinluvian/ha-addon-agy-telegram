@@ -2,7 +2,7 @@
 """
 Exhaustive security, zero-logging, Bitwarden Secrets Manager (`bws`), domain-pinned
 Chromium CDP blind injection, HA Ingress UI + WebSocket proxy, and non-root `agy`
-isolation tests for Antigravity Telegram Bridge v2.1.0.
+isolation tests for Antigravity Telegram Bridge v2.1.1.
 """
 
 from __future__ import annotations
@@ -43,9 +43,25 @@ def _find_free_port() -> int:
         return int(s.getsockname()[1])
 
 
-def _write_fake_bws(td: Path, db_path: Path) -> str:
-    """Create a faithful stub `bws` binary implementing secret list/create/edit/get/delete."""
-    script = td / "fake_bws"
+def _write_fake_bws(
+    td: Path,
+    db_path: Path,
+    *,
+    projects: list[dict[str, str]] | None = None,
+    read_only_projects: list[str] | None = None,
+    name: str = "fake_bws",
+) -> str:
+    """Create a faithful stub `bws` binary implementing project list + secret list/create/edit/get/delete."""
+    default_projects = (
+        [
+            {"id": "proj-1", "name": "Test Vault", "organizationId": "org-test"},
+            {"id": "proj-home-bot", "name": "Home Bot", "organizationId": "org-test"},
+        ]
+        if projects is None
+        else projects
+    )
+    ro_set = list(read_only_projects or [])
+    script = td / name
     script.write_text(
         textwrap.dedent(
             f"""\
@@ -54,6 +70,10 @@ def _write_fake_bws(td: Path, db_path: Path) -> str:
             from pathlib import Path
 
             DB = Path({str(db_path)!r})
+            PROJECTS = {json.dumps(default_projects)}
+            READ_ONLY = set({json.dumps(ro_set)})
+            ALLOWED_IDS = {{p["id"] for p in PROJECTS}}
+
             if not os.environ.get("BWS_ACCESS_TOKEN"):
                 print("Error: missing BWS_ACCESS_TOKEN", file=sys.stderr)
                 sys.exit(1)
@@ -66,6 +86,15 @@ def _write_fake_bws(td: Path, db_path: Path) -> str:
             def save(items):
                 DB.write_text(json.dumps(items, indent=2), encoding="utf-8")
 
+            def fail_404():
+                print(
+                    'Error:\\n0: Received error message from server: [404 Not Found] '
+                    '{{"object":"error","message":"Resource not found."}}\\n'
+                    'Location: crates/bws/src/command/secret.rs:148',
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+
             args = sys.argv[1:]
             # Strip global options (--output json --color no)
             cleaned = []
@@ -77,7 +106,15 @@ def _write_fake_bws(td: Path, db_path: Path) -> str:
                 cleaned.append(args[i])
                 i += 1
 
-            if len(cleaned) < 2 or cleaned[0] != "secret":
+            if len(cleaned) < 2:
+                print("unsupported command", file=sys.stderr)
+                sys.exit(2)
+
+            if cleaned[0] == "project" and cleaned[1] == "list":
+                print(json.dumps(PROJECTS))
+                sys.exit(0)
+
+            if cleaned[0] != "secret":
                 print("unsupported command", file=sys.stderr)
                 sys.exit(2)
 
@@ -97,8 +134,7 @@ def _write_fake_bws(td: Path, db_path: Path) -> str:
                     if it["id"] == sid:
                         print(json.dumps(it))
                         sys.exit(0)
-                print("secret not found", file=sys.stderr)
-                sys.exit(1)
+                fail_404()
 
             if sub == "create":
                 note = ""
@@ -112,6 +148,8 @@ def _write_fake_bws(td: Path, db_path: Path) -> str:
                         pos.append(rest[j])
                         j += 1
                 key, val, proj = pos[0], pos[1], pos[2]
+                if proj not in ALLOWED_IDS or proj in READ_ONLY:
+                    fail_404()
                 obj = {{
                     "id": str(uuid.uuid4()),
                     "organizationId": "org-test",
@@ -145,20 +183,25 @@ def _write_fake_bws(td: Path, db_path: Path) -> str:
                 sid = pos[0]
                 for it in items:
                     if it["id"] == sid:
+                        if it.get("projectId") in READ_ONLY:
+                            fail_404()
                         if key is not None: it["key"] = key
                         if val is not None: it["value"] = val
                         if note is not None: it["note"] = note
                         save(items)
                         print(json.dumps(it))
                         sys.exit(0)
-                print("secret not found", file=sys.stderr)
-                sys.exit(1)
+                fail_404()
 
             if sub == "delete":
                 sid = rest[0]
+                for it in items:
+                    if it["id"] == sid and it.get("projectId") in READ_ONLY:
+                        fail_404()
                 items = [it for it in items if it["id"] != sid]
                 save(items)
-                print(json.dumps([{{"id": sid}}]))
+                # Matches real bws v2.1.0 secret.rs:210 plain-text stdout!
+                print("1 secret deleted successfully.")
                 sys.exit(0)
 
             sys.exit(2)
@@ -507,14 +550,14 @@ class TestVaultBrokerCdpIngressAndZeroLeak(unittest.IsolatedAsyncioTestCase):
                 req_id = pending[0]["request_id"]
                 self.assertEqual(pending[0]["key"], "login/portal")
 
-                # Verify Telegram button points to HA Ingress Vault UI
+                # Verify Telegram button points to HA Ingress Vault UI (/{slug})
                 vault_msgs = [
                     p for m, p in tg.calls
                     if m == "sendFormattedText" and p.get("reply_markup")
                 ]
                 self.assertTrue(
                     any(
-                        "https://example.com/hassio/ingress/test_agy_bridge"
+                        "https://example.com/test_agy_bridge"
                         in json.dumps(p["reply_markup"])
                         for p in vault_msgs
                     )
@@ -805,6 +848,123 @@ class TestVaultBrokerCdpIngressAndZeroLeak(unittest.IsolatedAsyncioTestCase):
             await ingress.stop()
             ttyd_srv.close()
             await ttyd_srv.wait_closed()
+
+    async def test_bws_project_diagnostics_404_explanations_and_plain_text_delete(self) -> None:
+        """Verify bws secret delete handles plain-text stdout and 404 write errors produce exact diagnostics."""
+        tok = "0.11111111-2222-3333-4444-555555555555.SYNTHETIC_TOK_AAAA:SYNTHETIC_KEY_BBBB"
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+
+            # Case 1: Writable project + plain-text `bws secret delete` stdout
+            bws_ok_bin = _write_fake_bws(
+                td_p,
+                td_p / "db_ok.json",
+                projects=[{"id": "proj-rw-1", "name": "Home Vault", "organizationId": "org-111"}],
+                name="fake_bws_ok",
+            )
+            bws_ok = vault_broker.BwsClient(access_token=tok, project_id="proj-rw-1", bws_bin=bws_ok_bin)
+            diag_ok = await bws_ok.diagnose_project_access()
+            self.assertEqual(diag_ok["project_match"], {"id": "proj-rw-1", "name": "Home Vault"})
+            self.assertEqual(diag_ok["project_warning"], "")
+            created = await bws_ok.upsert_login(
+                key="login/sample",
+                label="Sample",
+                domains=["example.com"],
+                username="alice",
+                password="SYNTHETIC_PASSWORD_DELETE_TEST",
+            )
+            self.assertTrue(await bws_ok.delete_secret(created["id"]))
+            self.assertEqual(await bws_ok.list_metadata(), [])
+
+            # Case 2: Matched project but Read-Only Machine Account -> 404 explains "Can read, write"
+            bws_ro_bin = _write_fake_bws(
+                td_p,
+                td_p / "db_ro.json",
+                projects=[{"id": "proj-ro-1", "name": "My Logins", "organizationId": "org-222"}],
+                read_only_projects=["proj-ro-1"],
+                name="fake_bws_ro",
+            )
+            bws_ro = vault_broker.BwsClient(access_token=tok, project_id="proj-ro-1", bws_bin=bws_ro_bin)
+            with self.assertRaises(vault_broker.BwsError) as ctx_ro:
+                await bws_ro.upsert_login(
+                    key="login/sample",
+                    label="Sample",
+                    domains=["example.com"],
+                    username="alice",
+                    password="SYNTHETIC_PASSWORD_RO_TEST",
+                )
+            self.assertIn("Can read, write", str(ctx_ro.exception))
+            self.assertIn("My Logins", str(ctx_ro.exception))
+            self.assertNotIn("SYNTHETIC_PASSWORD_RO_TEST", str(ctx_ro.exception))
+
+            # Case 3: User accidentally pasted Organization ID as bws_project_id
+            bws_org = vault_broker.BwsClient(access_token=tok, project_id="org-111", bws_bin=bws_ok_bin)
+            diag_org = await bws_org.diagnose_project_access()
+            self.assertIsNone(diag_org["project_match"])
+            self.assertIn("Organization ID", diag_org["project_warning"])
+            self.assertIn("proj-rw-1", diag_org["project_warning"])
+            with self.assertRaises(vault_broker.BwsError) as ctx_org:
+                await bws_org.upsert_login(
+                    key="login/sample",
+                    label="Sample",
+                    domains=["example.com"],
+                    username="alice",
+                    password="SYNTHETIC_PASSWORD_ORG_TEST",
+                )
+            self.assertIn("Organization ID", str(ctx_org.exception))
+            self.assertIn("proj-rw-1", str(ctx_org.exception))
+
+            # Case 4: Machine Account has 0 projects assigned + /api/vault/status exposes project_warning
+            bws_empty_bin = _write_fake_bws(
+                td_p, td_p / "db_empty.json", projects=[], name="fake_bws_empty"
+            )
+            bws_empty = vault_broker.BwsClient(access_token=tok, project_id="proj-missing", bws_bin=bws_empty_bin)
+            ingress_port = _find_free_port()
+            broker = vault_broker.VaultBroker(
+                bws=bws_empty,
+                cdp=vault_broker.CdpCredentialInjector(""),
+            )
+            ingress = vault_ingress.VaultIngressServer(
+                broker, listen_host="127.0.0.1", listen_port=ingress_port
+            )
+            await ingress.start()
+            try:
+                r, w = await asyncio.open_connection("127.0.0.1", ingress_port)
+                w.write(
+                    f"GET /api/vault/status HTTP/1.1\r\nHost: 127.0.0.1:{ingress_port}\r\nConnection: close\r\n\r\n".encode()
+                )
+                await w.drain()
+                raw_resp = (await r.read()).decode("utf-8")
+                w.close()
+                await w.wait_closed()
+                body = json.loads(raw_resp.split("\r\n\r\n", 1)[1])
+                self.assertTrue(body["ok"])
+                self.assertEqual(body["projects"], [])
+                self.assertIsNone(body["project_match"])
+                self.assertIn("0 projects", body["project_warning"])
+                self.assertIn("Can read, write", body["project_warning"])
+            finally:
+                await ingress.stop()
+
+    async def test_vault_ingress_url_modes(self) -> None:
+        """Verify HA Ingress button URL chooses /{slug}, /app/{slug}/ingress, or /config/apps."""
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            agy_script = _write_fake_agy_script(td_p, "fake_agy.py", "pass\n")
+            bot, _tg = _make_bot(
+                td_p,
+                {
+                    "AGY_BIN": agy_script,
+                    "HA_EXTERNAL_URL": "https://example.com",
+                    "HA_ADDON_SLUG": "test_agy_bridge",
+                },
+            )
+            bot.ha_ingress_panel = True
+            self.assertEqual(bot._vault_ingress_url(), "https://example.com/test_agy_bridge")
+            bot.ha_ingress_panel = False
+            self.assertEqual(bot._vault_ingress_url(), "https://example.com/app/test_agy_bridge/ingress")
+            bot.ha_addon_slug = ""
+            self.assertEqual(bot._vault_ingress_url(), "https://example.com/config/apps")
 
 
 if __name__ == "__main__":

@@ -1,8 +1,8 @@
-# Antigravity Telegram Bridge — Home Assistant OS Add-on (v2.1.0)
+# Antigravity Telegram Bridge — Home Assistant OS Add-on (v2.1.1)
 
 Run **Google Antigravity CLI (`agy`)** directly on **64-bit Home Assistant OS** (Raspberry Pi 3/4/5 `aarch64` or `amd64`) and chat with it from **Telegram** — with full **Telegram Bot API 10.5 AI Agents** support, low-latency streaming & session pre-warming, a **zero-logging Home Assistant Ingress Vault → Bitwarden Secrets Manager + blind Chromium CDP auto-fill** pipeline, **non-root `agy` OS isolation**, a refined **steward/butler persona**, **persistent cross-conversation memory** (with bi-directional private GitHub sync), and single-call local **Home Assistant** control via the Supervisor API.
 
-## Key Features (v2.1.0)
+## Key Features (v2.1.1)
 
 - **Zero-Logging Secure Vault (Bitwarden Secrets Manager + Blind Browser Login):**
   - **HA Ingress 2-Tab Web UI (Zero Extra Ports):** The add-on's **Open Web UI** (port `8099`, protected by Home Assistant HTTPS & login) hosts both **🔐 Vault** and **💻 CLI Terminal**. Enter usernames, passwords, and optional 2FA/TOTP secrets straight into **Bitwarden Secrets Manager (`bws`)** in RAM — credentials never touch Telegram chat history, Telegram servers, logs, disk, or LLM context.
@@ -106,8 +106,8 @@ Run **Google Antigravity CLI (`agy`)** directly on **64-bit Home Assistant OS** 
 | `memory_dream_hour` | `4` | Local hour (`0`–`23`) for nightly idle memory consolidation (`-1` to disable) |
 | `memory_dream_model` | `"gemini-4-hydrogen-medium"` | Model used for off-peak nightly memory consolidation |
 | `ha_external_url` | `""` | Optional external Home Assistant base URL (e.g. `https://example.com`) used to build the one-tap **🔐 Open HA Vault UI** button in Telegram DMs |
-| `bws_access_token` | `""` | Optional Bitwarden Secrets Manager **Machine Account Access Token** (scoped to a single project; never exposed to `agy`) |
-| `bws_project_id` | `""` | Bitwarden Secrets Manager Project UUID where logins are stored |
+| `bws_access_token` | `""` | Optional Bitwarden Secrets Manager **Machine Account Access Token** (grant the Machine Account **Can read, write** access on its target project under **Machine Accounts → Projects**; never exposed to `agy`) |
+| `bws_project_id` | `""` | Bitwarden Secrets Manager **Project UUID** (not Organization ID) where logins are stored |
 | `bws_server_url` | `""` | Optional Bitwarden server override (leave blank for US `bitwarden.com`; set EU or self-hosted server URL if needed) |
 | `chromium_cdp_url` | `""` | Optional Chromium Chrome DevTools Protocol endpoint (e.g. `http://localhost:9222` or your Chromium add-on's Docker hostname on port `9222`) for domain-pinned blind credential auto-fill via `vault-fill` |
 

@@ -308,6 +308,10 @@ class BwsClient:
         self._lock = asyncio.Lock()
 
     @property
+    def has_token(self) -> bool:
+        return bool(self._access_token)
+
+    @property
     def configured(self) -> bool:
         return bool(self._access_token and self.project_id)
 
@@ -327,6 +331,7 @@ class BwsClient:
         args: list[str],
         *,
         redact_values: list[str] | None = None,
+        expect_json: bool = True,
     ) -> Any:
         if not self._access_token:
             raise BwsError("Bitwarden Secrets Manager is not configured (missing bws_access_token).")
@@ -366,10 +371,143 @@ class BwsClient:
         raw_out = stdout_b.decode("utf-8", errors="replace").strip()
         if not raw_out:
             return None
+        if not expect_json:
+            return raw_out
         try:
             return json.loads(raw_out)
         except json.JSONDecodeError as exc:
             raise BwsError("Bitwarden Secrets Manager returned unexpected non-JSON output.") from exc
+
+    async def _list_projects_unlocked(self) -> list[dict[str, str]]:
+        """List non-sensitive Bitwarden project metadata accessible to this Machine Account."""
+        if not self._access_token:
+            return []
+        items = await self._run_bws(["project", "list"])
+        if not isinstance(items, list):
+            return []
+        out: list[dict[str, str]] = []
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            pid = str(it.get("id") or "").strip()
+            if not pid:
+                continue
+            out.append(
+                {
+                    "id": pid,
+                    "name": str(it.get("name") or "").strip() or "(unnamed project)",
+                    "organization_id": str(it.get("organizationId") or "").strip(),
+                }
+            )
+        out.sort(key=lambda r: (r["name"].lower(), r["id"]))
+        return out
+
+    async def list_projects(self) -> list[dict[str, str]]:
+        """List accessible Bitwarden projects (strictly non-sensitive id/name/org_id)."""
+        if not self._access_token:
+            return []
+        async with self._lock:
+            return await self._list_projects_unlocked()
+
+    async def _diagnose_project_unlocked(self) -> dict[str, Any]:
+        """Verify whether `self.project_id` matches an accessible Bitwarden project."""
+        if not self._access_token:
+            return {
+                "projects": [],
+                "project_match": None,
+                "project_warning": "",
+                "projects_error": "",
+            }
+        try:
+            projects = await self._list_projects_unlocked()
+        except BwsError as exc:
+            return {
+                "projects": [],
+                "project_match": None,
+                "project_warning": "",
+                "projects_error": str(exc),
+            }
+
+        cfg_pid = self.project_id.lower()
+        match: dict[str, str] | None = None
+        is_org_id = False
+        for p in projects:
+            if cfg_pid and p["id"].lower() == cfg_pid:
+                match = {"id": p["id"], "name": p["name"]}
+                break
+            if cfg_pid and p.get("organization_id", "").lower() == cfg_pid:
+                is_org_id = True
+
+        warning = ""
+        if not cfg_pid:
+            if projects:
+                avail = ", ".join(f"{p['name']} ({p['id']})" for p in projects[:5])
+                warning = (
+                    "bws_project_id is not set in Add-on Configuration. "
+                    f"Accessible project(s): {avail}."
+                )
+            else:
+                warning = (
+                    "bws_project_id is not set and this Machine Account has access to 0 projects. "
+                    "In Bitwarden Secrets Manager, open Machine Accounts -> your account -> Projects tab, "
+                    "add your project, and set permission to 'Can read, write'."
+                )
+        elif match is None:
+            if is_org_id:
+                avail = ", ".join(f"{p['name']} ({p['id']})" for p in projects[:5])
+                warning = (
+                    "Configured bws_project_id matches your Bitwarden Organization ID, not a Project ID. "
+                    f"Update bws_project_id in Add-on Configuration to your Project ID: {avail}."
+                )
+            elif projects:
+                avail = ", ".join(f"{p['name']} ({p['id']})" for p in projects[:5])
+                warning = (
+                    f"Configured bws_project_id ({self.project_id}) was not found among projects "
+                    f"accessible to this Machine Account ({avail}). Update bws_project_id or grant "
+                    "this Machine Account 'Can read, write' access to the project."
+                )
+            else:
+                warning = (
+                    "This Bitwarden Machine Account has access to 0 projects. "
+                    "In Bitwarden Secrets Manager, open Machine Accounts -> your account -> Projects tab, "
+                    "add your project, and set permission to 'Can read, write'."
+                )
+
+        public_projects = [{"id": p["id"], "name": p["name"]} for p in projects]
+        return {
+            "projects": public_projects,
+            "project_match": match,
+            "project_warning": warning,
+            "projects_error": "",
+        }
+
+    async def diagnose_project_access(self) -> dict[str, Any]:
+        """Inspect accessible Bitwarden projects and detect Project ID / access mismatches."""
+        if not self._access_token:
+            return {
+                "projects": [],
+                "project_match": None,
+                "project_warning": "",
+                "projects_error": "",
+            }
+        async with self._lock:
+            return await self._diagnose_project_unlocked()
+
+    async def _explain_404_unlocked(self, orig_error: str, *, action: str = "write to") -> str:
+        """Turn Bitwarden's opaque 404 Resource not found into an actionable fix message."""
+        diag = await self._diagnose_project_unlocked()
+        if diag.get("project_warning"):
+            return f"{diag['project_warning']} (Bitwarden error: {orig_error})"
+        match = diag.get("project_match")
+        if isinstance(match, dict) and match.get("name"):
+            pname = match["name"]
+            return (
+                f"Bitwarden returned 404 Resource not found while trying to {action} project '{pname}'. "
+                "Bitwarden returns 404 when a Machine Account only has read-only ('Can read') access. "
+                f"In Bitwarden Secrets Manager, open Machine Accounts -> your account -> Projects tab "
+                f"and change '{pname}' from 'Can read' to 'Can read, write'."
+            )
+        return orig_error
 
     async def list_metadata(self) -> list[dict[str, Any]]:
         """List non-sensitive metadata for all secrets in the configured project."""
@@ -441,36 +579,45 @@ class BwsClient:
                             match_id = str(item.get("id") or "")
                             break
 
-                if match_id:
-                    saved = await self._run_bws(
-                        [
-                            "secret",
-                            "edit",
-                            "--key",
-                            norm_key,
-                            "--value",
-                            value_json,
-                            "--note",
-                            note_json,
-                            match_id,
-                        ],
-                        redact_values=scrub,
-                    )
-                    updated = True
-                else:
-                    saved = await self._run_bws(
-                        [
-                            "secret",
-                            "create",
-                            "--note",
-                            note_json,
-                            norm_key,
-                            value_json,
-                            self.project_id,
-                        ],
-                        redact_values=scrub,
-                    )
-                    updated = False
+                try:
+                    if match_id:
+                        saved = await self._run_bws(
+                            [
+                                "secret",
+                                "edit",
+                                "--key",
+                                norm_key,
+                                "--value",
+                                value_json,
+                                "--note",
+                                note_json,
+                                match_id,
+                            ],
+                            redact_values=scrub,
+                        )
+                        updated = True
+                    else:
+                        saved = await self._run_bws(
+                            [
+                                "secret",
+                                "create",
+                                "--note",
+                                note_json,
+                                norm_key,
+                                value_json,
+                                self.project_id,
+                            ],
+                            redact_values=scrub,
+                        )
+                        updated = False
+                except BwsError as exc:
+                    err_low = str(exc).lower()
+                    if "404" in err_low or "resource not found" in err_low:
+                        friendly = await self._explain_404_unlocked(
+                            str(exc), action="save a secret to"
+                        )
+                        raise BwsError(friendly) from exc
+                    raise
 
             meta = _metadata_only_record(saved if isinstance(saved, dict) else {"id": match_id or "", "key": norm_key, "note": note_json})
             meta["updated"] = updated
@@ -550,7 +697,16 @@ class BwsClient:
         if not re.fullmatch(r"[0-9a-fA-F-]{8,64}", sid):
             raise ValueError("Invalid secret ID.")
         async with self._lock:
-            await self._run_bws(["secret", "delete", sid])
+            try:
+                await self._run_bws(["secret", "delete", sid], expect_json=False)
+            except BwsError as exc:
+                err_low = str(exc).lower()
+                if "404" in err_low or "resource not found" in err_low:
+                    friendly = await self._explain_404_unlocked(
+                        str(exc), action="delete a secret from"
+                    )
+                    raise BwsError(friendly) from exc
+                raise
         log.info("[vault] deleted Bitwarden secret id=%s", sid)
         return True
 
