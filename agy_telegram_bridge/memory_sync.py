@@ -77,7 +77,12 @@ _SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("jwt_token", re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")),
     ("github_pat", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b")),
     ("aws_access_key", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
-    ("openai_api_key", re.compile(r"\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{20,}\b")),
+    (
+        "openai_api_key",
+        re.compile(
+            r"\bsk-(?:(?:proj|live|test|svcacct|admin|ant)-[A-Za-z0-9_-]{20,}|[A-Za-z0-9]{20,})\b"
+        ),
+    ),
     ("google_api_key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
     ("bitwarden_bws_token", re.compile(r"\b0\.[0-9a-fA-F-]{36}\.[A-Za-z0-9+/=_-]{16,}:[A-Za-z0-9+/=_-]{16,}\b")),
     ("private_key_block", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----")),
@@ -117,29 +122,57 @@ def agy_subprocess_user_kwargs() -> dict[str, Any]:
 
 
 def chown_for_agy(path: Path, *, recursive: bool = False) -> None:
-    """Ensure files created by the root bridge inside agy's workspace remain owned by agy."""
+    """Ensure files created by the root bridge inside agy's workspace remain owned by agy.
+
+    Never follows symlinks (skips symlink targets and passes `follow_symlinks=False`)
+    so a symlink planted inside the workspace cannot trick root into chowning host files.
+    """
     ugid = resolve_agy_ugid()
     if ugid is None:
         return
     uid, gid = ugid
     try:
-        if not path.exists():
-            return
-        os.chown(path, uid, gid)
-        if recursive and path.is_dir():
-            for root, dirs, files in os.walk(path):
-                for d in dirs:
-                    try:
-                        os.chown(os.path.join(root, d), uid, gid)
-                    except OSError:
-                        pass
-                for f in files:
-                    try:
-                        os.chown(os.path.join(root, f), uid, gid)
-                    except OSError:
-                        pass
+        st = os.lstat(path)
     except OSError:
-        pass
+        return
+    if stat.S_ISLNK(st.st_mode):
+        log.warning("Refusing to chown symlink path: %s", path)
+        return
+    try:
+        os.chown(path, uid, gid, follow_symlinks=False)
+    except OSError:
+        return
+    if recursive and stat.S_ISDIR(st.st_mode):
+        for root, dirs, files in os.walk(path, followlinks=False):
+            safe_dirs: list[str] = []
+            for d in dirs:
+                dp = os.path.join(root, d)
+                try:
+                    dst = os.lstat(dp)
+                except OSError:
+                    continue
+                if stat.S_ISLNK(dst.st_mode):
+                    log.warning("Skipping symlink directory during recursive chown: %s", dp)
+                    continue
+                safe_dirs.append(d)
+                try:
+                    os.chown(dp, uid, gid, follow_symlinks=False)
+                except OSError:
+                    pass
+            dirs[:] = safe_dirs
+            for f in files:
+                fp = os.path.join(root, f)
+                try:
+                    fst = os.lstat(fp)
+                except OSError:
+                    continue
+                if stat.S_ISLNK(fst.st_mode):
+                    log.warning("Skipping symlink file during recursive chown: %s", fp)
+                    continue
+                try:
+                    os.chown(fp, uid, gid, follow_symlinks=False)
+                except OSError:
+                    pass
 
 
 def scan_for_secrets(text: str, extra_secrets: list[str] | None = None) -> list[str]:

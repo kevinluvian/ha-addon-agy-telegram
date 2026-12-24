@@ -25,6 +25,7 @@ CONFIG_YAML = ADDON_DIR / "config.yaml"
 RUN_SH = ADDON_DIR / "run.sh"
 DOCKERFILE = ADDON_DIR / "Dockerfile"
 HA_SKILL = ADDON_DIR / "home_assistant_skill.md"
+MEDIA_SKILL = ADDON_DIR / "media_skill.md"
 MEMORY_PROTOCOL = ADDON_DIR / "memory_protocol.md"
 BUTLER_MD = ADDON_DIR / "personas" / "butler.md"
 NEUTRAL_MD = ADDON_DIR / "personas" / "neutral.md"
@@ -110,7 +111,7 @@ class TestConfigYamlAndParity(unittest.TestCase):
         self.run_text = RUN_SH.read_text(encoding="utf-8")
 
     def test_config_yaml_metadata_and_shutdown_timeout(self) -> None:
-        self.assertEqual(self.cfg["version"], "2.2.0")
+        self.assertEqual(self.cfg["version"], "2.3.0")
         self.assertEqual(self.cfg["slug"], "agy_telegram_bridge")
         self.assertEqual(self.cfg["arch"], ["aarch64", "amd64"])
         self.assertTrue(self.cfg["homeassistant_api"])
@@ -123,7 +124,7 @@ class TestConfigYamlAndParity(unittest.TestCase):
         options = self.cfg["options"]
         schema = self.cfg["schema"]
         self.assertEqual(set(options.keys()), set(schema.keys()))
-        self.assertGreaterEqual(len(options), 40)
+        self.assertGreaterEqual(len(options), 44)
 
         for key, spec in schema.items():
             default = options[key]
@@ -132,8 +133,9 @@ class TestConfigYamlAndParity(unittest.TestCase):
                 self.assertIsInstance(default, str, f"{key} default must be str")
             elif spec == "bool":
                 self.assertIsInstance(default, bool, f"{key} default must be bool")
-            elif spec.startswith("list(") and spec.endswith(")"):
-                choices = spec[5:-1].split("|")
+            elif spec.startswith("list(") and (spec.endswith(")") or spec.endswith(")?")):
+                inner = spec[:-1] if spec.endswith("?") else spec
+                choices = inner[5:-1].split("|")
                 self.assertIn(default, choices, f"{key}={default!r} not in {choices}")
             elif re.fullmatch(r"int\(-?\d+,-?\d+\)", spec):
                 lo, hi = (int(x) for x in spec[4:-1].split(","))
@@ -196,8 +198,16 @@ class TestConfigYamlAndParity(unittest.TestCase):
             "bws_server_url",
             "chromium_cdp_url",
             "chromium_addon_slug",
+            "voice_stt_backend",
+            "voice_stt_engine",
+            "voice_stt_language",
+            "voice_stt_wyoming_host",
         ):
             self.assertIn(vk, options)
+            self.assertIn(vk, schema)
+        self.assertEqual(options["voice_stt_backend"], "auto")
+        for stt_mode in ("auto", "ha_stt", "wyoming", "off"):
+            self.assertIn(stt_mode, schema["voice_stt_backend"])
         # Ensure existing v1.0.4 agy_mode choices remain valid
         for mode in ("auto", "turbo", "accept-edits", "plan", "default"):
             self.assertIn(mode, schema["agy_mode"])
@@ -218,17 +228,18 @@ class TestConfigYamlAndParity(unittest.TestCase):
 
         bot_src = (ADDON_DIR / "bot.py").read_text(encoding="utf-8")
         mem_src = (ADDON_DIR / "memory_sync.py").read_text(encoding="utf-8")
-        combined = bot_src + "\n" + mem_src + "\n" + self.run_text
+        stt_src = (ADDON_DIR / "voice_stt.py").read_text(encoding="utf-8")
+        html_src = (ADDON_DIR / "html_render.py").read_text(encoding="utf-8")
+        combined = bot_src + "\n" + mem_src + "\n" + stt_src + "\n" + html_src + "\n" + self.run_text
 
-        # Every non-system export must be referenced in bot.py or memory_sync.py
-        # (except TURN_TIMEOUT_SEC which may be read via bot.py once parallel PR lands).
-        py_combined = bot_src + "\n" + mem_src
+        # Every non-system export must be referenced in Python runtime modules
+        py_combined = bot_src + "\n" + mem_src + "\n" + stt_src + "\n" + html_src
         missing = [
             v
             for v in sorted(app_exports)
             if v not in py_combined and v != "TURN_TIMEOUT_SEC"
         ]
-        self.assertEqual(missing, [], f"Exported env vars unused in bot.py/memory_sync.py: {missing}")
+        self.assertEqual(missing, [], f"Exported env vars unused in Python runtime: {missing}")
         self.assertIn("TURN_TIMEOUT_SEC", combined)
 
 
@@ -242,31 +253,44 @@ class TestDockerfileAndShellSyntax(unittest.TestCase):
         lines = df.splitlines()
         self.assertEqual(lines[0].strip(), "FROM debian:bookworm-slim")
 
+        # Lines 1-73 preserve Pi 5 Docker layer cache (base apt, ttyd, agy, agy user, bws)
+        cached_prefix = "\n".join(lines[:73])
+        self.assertIn("/usr/local/bin/bws --version", lines[71])
+        self.assertNotIn("ffmpeg", cached_prefix)
+        self.assertNotIn("COPY ", cached_prefix)
+
         workdir_idx = next(i for i, l in enumerate(lines) if l.strip() == "WORKDIR /app")
         above = "\n".join(lines[:workdir_idx])
         below = "\n".join(lines[workdir_idx:])
+        after_73_before_workdir = "\n".join(lines[73:workdir_idx])
 
-        # Keep apt, ttyd, agy, non-root user, and bws install cached above WORKDIR /app with no app COPYs
+        # Keep apt, ttyd, agy, non-root user, bws, and ffmpeg cached above WORKDIR /app with no app COPYs
         self.assertIn("apt-get install", above)
         self.assertIn("ttyd", above)
         self.assertIn("antigravity.google/cli/install.sh", above)
         self.assertIn("useradd -u 1000 -g agy", above)
         self.assertIn("chmod 0700 /usr/local/bin/bws", above)
         self.assertIn("sha256sum -c -", above)
+        self.assertIn("ffmpeg", after_73_before_workdir)
         self.assertNotIn("COPY ", above)
 
         # Every COPY source under WORKDIR /app must exist on disk
         copies = re.findall(r"^COPY\s+(\S+)\s+(\S+)", below, re.MULTILINE)
-        self.assertGreaterEqual(len(copies), 14)
+        self.assertGreaterEqual(len(copies), 17)
+        copied_srcs = {src for src, _dst in copies}
+        for req_src in ("voice_stt.py", "html_render.py", "media_skill.md"):
+            self.assertIn(req_src, copied_srcs)
         for src, _dst in copies:
             target = ADDON_DIR / src.rstrip("/")
             self.assertTrue(target.exists(), f"Dockerfile COPY target missing: {target}")
 
-        # Verify executable bits, ha-ctl/vault-fill/vault-list symlinks, and ttyd_index build
+        # Verify executable bits, CLI symlinks (ha-ctl, vault-fill, vault-list, render-html-video), and ttyd_index build
         self.assertIn("chmod +x /app/bot.py /app/run.sh /app/build_ttyd_index.py /app/ha_ctl.py /app/vault_cli.py", below)
+        self.assertIn("chmod 0755 /app/html_render.py", below)
         self.assertIn("ln -sf /app/ha_ctl.py /usr/local/bin/ha-ctl", below)
         self.assertIn("ln -sf /app/vault_cli.py /usr/local/bin/vault-fill", below)
         self.assertIn("ln -sf /app/vault_cli.py /usr/local/bin/vault-list", below)
+        self.assertIn("ln -sf /app/html_render.py /usr/local/bin/render-html-video", below)
         self.assertIn("python3 /app/build_ttyd_index.py /usr/local/bin/ttyd /app/ttyd_index.html", below)
         self.assertIn('CMD ["/app/run.sh"]', below)
 
@@ -365,6 +389,10 @@ class TestRunShEndToEnd(unittest.TestCase):
                 HA_SKILL.read_text(encoding="utf-8"),
             )
             self.assertEqual(
+                (dh / ".gemini/skills/interactive-media/SKILL.md").read_text(encoding="utf-8"),
+                MEDIA_SKILL.read_text(encoding="utf-8"),
+            )
+            self.assertEqual(
                 (ws / "memory/PROTOCOL.md").read_text(encoding="utf-8"),
                 MEMORY_PROTOCOL.read_text(encoding="utf-8"),
             )
@@ -396,6 +424,10 @@ class TestRunShEndToEnd(unittest.TestCase):
             self.assertEqual(bot_env["STREAMING_MODE"], "auto")
             self.assertEqual(bot_env["GROUP_PROCESSING_REACTION"], "👀")
             self.assertEqual(bot_env["TURN_TIMEOUT_SEC"], "300")
+            self.assertEqual(bot_env["VOICE_STT_BACKEND"], "auto")
+            self.assertEqual(bot_env["VOICE_STT_ENGINE"], "")
+            self.assertEqual(bot_env["VOICE_STT_LANGUAGE"], "")
+            self.assertEqual(bot_env["VOICE_STT_WYOMING_HOST"], "")
             self.assertEqual(bot_env["MEMORY_DIR"], str(ws / "memory"))
             self.assertEqual(bot_env["STATE_FILE"], str(dh / "state.json"))
 
@@ -692,17 +724,23 @@ class TestPersonasAndPublicPrivacy(unittest.TestCase):
         self.assertIn("--no-verify", ha_skill)
         self.assertIn("memory/topics/home.md", ha_skill)
 
-        # README & personas match v2.2.0
-        self.assertIn("v2.2.0", readme)
+        # README, skills & personas match v2.3.0
+        self.assertIn("v2.3.0", readme)
         self.assertIn("turn_timeout_sec", readme)
         self.assertIn("group_wake_words", readme)
         self.assertIn("group_wake_word_max_typos", readme)
         self.assertIn("bws_access_token", readme)
         self.assertIn("chromium_cdp_url", readme)
+        self.assertIn("voice_stt_backend", readme)
+        self.assertIn("render-html-video", readme)
         vault_skill = (ADDON_DIR / "vault_skill.md").read_text(encoding="utf-8")
         self.assertTrue(vault_skill.startswith("---\nname: secure-vault\n"))
         self.assertIn("vault-fill", vault_skill)
         self.assertIn("[[request_credential:", vault_skill)
+        media_skill = MEDIA_SKILL.read_text(encoding="utf-8")
+        self.assertTrue(media_skill.startswith("---\nname: interactive-media\n"))
+        self.assertIn("render-html-video", media_skill)
+        self.assertIn("[[send_video:", media_skill)
         self.assertIn("[[send_photo:", butler)
         self.assertIn("[[send_photo:", neutral)
 

@@ -118,41 +118,199 @@ def _strip_none(payload: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in payload.items() if v is not None}
 
 
+_FALLBACK_MIME_TYPES: dict[str, str] = {
+    ".html": "text/html",
+    ".htm": "text/html",
+    ".mp4": "video/mp4",
+    ".m4v": "video/mp4",
+    ".webm": "video/webm",
+    ".ogg": "audio/ogg",
+    ".oga": "audio/ogg",
+    ".opus": "audio/ogg",
+    ".webp": "image/webp",
+    ".m4a": "audio/mp4",
+    ".mp3": "audio/mpeg",
+    ".wav": "audio/wav",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".svg": "image/svg+xml",
+    ".pdf": "application/pdf",
+}
+
+_MULTIPART_CHUNK_BYTES = 65536
+
+
+def _guess_mime_type(filename: str) -> str:
+    """Guess MIME type with explicit fallbacks for minimal Linux containers."""
+    ext = Path(filename or "").suffix.lower()
+    if ext in _FALLBACK_MIME_TYPES:
+        return _FALLBACK_MIME_TYPES[ext]
+    ctype, _ = mimetypes.guess_type(filename or "")
+    return ctype or "application/octet-stream"
+
+
+def _sanitize_multipart_filename(filename: str) -> str:
+    return (
+        (filename or "file.bin")
+        .replace("\\", "_")
+        .replace('"', "_")
+        .replace("\r", "")
+        .replace("\n", "")
+    )
+
+
+class _MultipartStream:
+    """
+    File-like RFC 7578 multipart/form-data reader with exact precomputed Content-Length.
+    Streams on-disk `Path` entries in 64 KiB chunks so large uploads never allocate
+    2-3x file size in RAM.
+    """
+
+    def __init__(
+        self,
+        fields: dict[str, Any],
+        files: dict[str, tuple[str, bytes | Path, str]],
+        *,
+        boundary: str | None = None,
+    ) -> None:
+        self.boundary = boundary or f"----AgyTelegramBridge{uuid.uuid4().hex}"
+        self.content_type = f"multipart/form-data; boundary={self.boundary}"
+        self._segments: list[bytes | tuple[Path, int]] = []
+        total = 0
+
+        for name, value in fields.items():
+            if value is None:
+                continue
+            if isinstance(value, bool):
+                str_val = "true" if value else "false"
+            elif isinstance(value, (dict, list)):
+                str_val = json.dumps(value, ensure_ascii=False)
+            else:
+                str_val = str(value)
+            part = (
+                f"--{self.boundary}\r\n"
+                f'Content-Disposition: form-data; name="{name}"\r\n\r\n'
+                f"{str_val}\r\n"
+            ).encode("utf-8")
+            self._segments.append(part)
+            total += len(part)
+
+        for field_name, (filename, data_or_path, content_type) in files.items():
+            safe_name = _sanitize_multipart_filename(filename)
+            head = (
+                f"--{self.boundary}\r\n"
+                f'Content-Disposition: form-data; name="{field_name}"; filename="{safe_name}"\r\n'
+                f"Content-Type: {content_type}\r\n\r\n"
+            ).encode("utf-8")
+            self._segments.append(head)
+            total += len(head)
+            if isinstance(data_or_path, Path):
+                fsize = data_or_path.stat().st_size
+                self._segments.append((data_or_path, fsize))
+                total += fsize
+            else:
+                self._segments.append(data_or_path)
+                total += len(data_or_path)
+            self._segments.append(b"\r\n")
+            total += 2
+
+        trailer = f"--{self.boundary}--\r\n".encode("utf-8")
+        self._segments.append(trailer)
+        total += len(trailer)
+
+        self.content_length = total
+        self._seg_idx = 0
+        self._bytes_offset = 0
+        self._fh: Any = None
+        self._file_remaining = 0
+
+    def reset(self) -> None:
+        self.close()
+        self._seg_idx = 0
+        self._bytes_offset = 0
+        self._file_remaining = 0
+
+    def close(self) -> None:
+        if self._fh is not None:
+            try:
+                self._fh.close()
+            except OSError:
+                pass
+            self._fh = None
+
+    def read(self, amt: int = _MULTIPART_CHUNK_BYTES) -> bytes:
+        if amt is None or amt < 0:
+            chunks: list[bytes] = []
+            while True:
+                c = self.read(_MULTIPART_CHUNK_BYTES)
+                if not c:
+                    break
+                chunks.append(c)
+            return b"".join(chunks)
+        if amt == 0:
+            return b""
+
+        while self._seg_idx < len(self._segments):
+            seg = self._segments[self._seg_idx]
+            if isinstance(seg, bytes):
+                rem = len(seg) - self._bytes_offset
+                if rem <= 0:
+                    self._seg_idx += 1
+                    self._bytes_offset = 0
+                    continue
+                take = min(amt, rem)
+                chunk = seg[self._bytes_offset : self._bytes_offset + take]
+                self._bytes_offset += take
+                if self._bytes_offset >= len(seg):
+                    self._seg_idx += 1
+                    self._bytes_offset = 0
+                return chunk
+            path, expected_size = seg
+            if self._fh is None:
+                self._fh = path.open("rb")
+                self._file_remaining = expected_size
+            if self._file_remaining <= 0:
+                self.close()
+                self._seg_idx += 1
+                continue
+            chunk = self._fh.read(min(amt, self._file_remaining))
+            if not chunk:
+                self.close()
+                raise OSError(f"File {path.name} truncated during multipart upload")
+            self._file_remaining -= len(chunk)
+            if self._file_remaining <= 0:
+                self.close()
+                self._seg_idx += 1
+            return chunk
+        return b""
+
+
 def _build_multipart_body(
     fields: dict[str, Any],
-    files: dict[str, tuple[str, bytes, str]],
+    files: dict[str, tuple[str, bytes | Path, str]],
 ) -> tuple[bytes, str]:
-    """Build an RFC 7578 multipart/form-data payload using stdlib only."""
-    boundary = f"----AgyTelegramBridge{uuid.uuid4().hex}"
-    chunks: list[bytes] = []
+    """Build an RFC 7578 multipart/form-data payload as bytes using stdlib only."""
+    stream = _MultipartStream(fields, files)
+    try:
+        return stream.read(-1), stream.content_type
+    finally:
+        stream.close()
 
-    for name, value in fields.items():
-        if value is None:
-            continue
-        if isinstance(value, bool):
-            str_val = "true" if value else "false"
-        elif isinstance(value, (dict, list)):
-            str_val = json.dumps(value, ensure_ascii=False)
-        else:
-            str_val = str(value)
-        chunks.append(
-            f"--{boundary}\r\n"
-            f'Content-Disposition: form-data; name="{name}"\r\n\r\n'
-            f"{str_val}\r\n".encode("utf-8")
-        )
 
-    for field_name, (filename, data, content_type) in files.items():
-        safe_name = filename.replace('"', "_").replace("\r", "").replace("\n", "")
-        chunks.append(
-            f"--{boundary}\r\n"
-            f'Content-Disposition: form-data; name="{field_name}"; filename="{safe_name}"\r\n'
-            f"Content-Type: {content_type}\r\n\r\n".encode("utf-8")
-        )
-        chunks.append(data)
-        chunks.append(b"\r\n")
-
-    chunks.append(f"--{boundary}--\r\n".encode("utf-8"))
-    return b"".join(chunks), f"multipart/form-data; boundary={boundary}"
+def _prepare_file_input(
+    file_input: Path | str | tuple[str, bytes, str],
+    default_name: str,
+) -> tuple[str, bytes | Path, str]:
+    """Prepare a file input for streaming multipart upload without reading disk files into RAM."""
+    if isinstance(file_input, tuple):
+        filename, data, content_type = file_input
+        name = filename or default_name
+        return (name, data, content_type or _guess_mime_type(name))
+    p = Path(file_input)
+    name = p.name or default_name
+    return (name, p, _guess_mime_type(name))
 
 
 def _load_file_input(
@@ -161,11 +319,31 @@ def _load_file_input(
 ) -> tuple[str, bytes, str]:
     if isinstance(file_input, tuple):
         filename, data, content_type = file_input
-        return (filename, data, content_type or "application/octet-stream")
+        name = filename or default_name
+        return (name, data, content_type or _guess_mime_type(name))
     p = Path(file_input)
-    data = p.read_bytes()
-    ctype, _ = mimetypes.guess_type(p.name)
-    return (p.name or default_name, data, ctype or "application/octet-stream")
+    name = p.name or default_name
+    return (name, p.read_bytes(), _guess_mime_type(name))
+
+
+def _compute_upload_timeout(
+    files: dict[str, tuple[str, bytes | Path, str]],
+    explicit_timeout: float | None = None,
+) -> float:
+    """Scale multipart upload timeout dynamically with total payload size (60s..300s)."""
+    if explicit_timeout is not None:
+        return max(10.0, float(explicit_timeout))
+    total_bytes = 0
+    for _fn, payload, _ct in files.values():
+        if isinstance(payload, Path):
+            try:
+                total_bytes += payload.stat().st_size
+            except OSError:
+                pass
+        else:
+            total_bytes += len(payload)
+    size_mb = total_bytes / (1024.0 * 1024.0)
+    return max(60.0, min(300.0, 60.0 + size_mb * 4.0))
 
 
 _NON_IDEMPOTENT_METHODS: frozenset[str] = frozenset(
@@ -247,6 +425,7 @@ class TelegramAPI:
             self.port,
             timeout=timeout,
             context=self._ssl_context,
+            blocksize=_MULTIPART_CHUNK_BYTES,
         )
 
     def _acquire_conn_ex(self, timeout: float) -> tuple[http.client.HTTPSConnection, bool]:
@@ -371,7 +550,7 @@ class TelegramAPI:
         conn: http.client.HTTPSConnection,
         http_method: str,
         path: str,
-        body: bytes | None,
+        body: bytes | _MultipartStream | None,
         headers: dict[str, str],
     ) -> tuple[int, bytes, bool]:
         conn.request(http_method, path, body=body, headers=headers)
@@ -385,7 +564,7 @@ class TelegramAPI:
         self,
         method: str,
         *,
-        body: bytes | None,
+        body: bytes | _MultipartStream | None,
         headers: dict[str, str],
         http_method: str = "POST",
         timeout: float = 40.0,
@@ -401,6 +580,8 @@ class TelegramAPI:
                 for attempt in range(2):
                     if self._closed or self._poll_aborted:
                         raise ConnectionAbortedError("TelegramAPI poll aborted")
+                    if attempt > 0 and hasattr(body, "reset"):
+                        body.reset()  # type: ignore[union-attr]
                     if self._poll_conn is None:
                         self._poll_conn = self._create_connection(timeout)
                     else:
@@ -438,6 +619,8 @@ class TelegramAPI:
         # CannotSendRequest) to avoid duplicating messages after a fresh connection fails mid-flight.
         non_idempotent = method in _NON_IDEMPOTENT_METHODS
         for attempt in range(2):
+            if attempt > 0 and hasattr(body, "reset"):
+                body.reset()  # type: ignore[union-attr]
             conn, reused = self._acquire_conn_ex(timeout)
             released = False
             try:
@@ -492,22 +675,26 @@ class TelegramAPI:
         self,
         method: str,
         fields: dict[str, Any],
-        files: dict[str, tuple[str, bytes, str]],
-        timeout: float = 60.0,
+        files: dict[str, tuple[str, bytes | Path, str]],
+        timeout: float | None = None,
     ) -> dict[str, Any]:
-        body, content_type = _build_multipart_body(fields, files)
+        eff_timeout = _compute_upload_timeout(files, timeout)
+        stream = _MultipartStream(fields, files)
         headers = {
-            "Content-Type": content_type,
-            "Content-Length": str(len(body)),
+            "Content-Type": stream.content_type,
+            "Content-Length": str(stream.content_length),
         }
-        return self._request_sync(
-            method,
-            body=body,
-            headers=headers,
-            http_method="POST",
-            timeout=timeout,
-            use_poll_conn=False,
-        )
+        try:
+            return self._request_sync(
+                method,
+                body=stream,
+                headers=headers,
+                http_method="POST",
+                timeout=eff_timeout,
+                use_poll_conn=False,
+            )
+        finally:
+            stream.close()
 
     async def call(
         self,
@@ -554,13 +741,14 @@ class TelegramAPI:
         self,
         method: str,
         fields: dict[str, Any],
-        files: dict[str, tuple[str, bytes, str]],
-        timeout: float = 60.0,
+        files: dict[str, tuple[str, bytes | Path, str]],
+        timeout: float | None = None,
         *,
         retry_on_429: bool = True,
         max_429_retries: int = 2,
     ) -> dict[str, Any]:
         """Execute a Telegram Bot API multipart/form-data method with 429 retry."""
+        eff_timeout = _compute_upload_timeout(files, timeout)
         attempt = 0
         while True:
             try:
@@ -569,7 +757,7 @@ class TelegramAPI:
                     method,
                     fields,
                     files,
-                    timeout,
+                    eff_timeout,
                 )
             except TelegramAPIError as exc:
                 if (
@@ -1139,6 +1327,7 @@ class TelegramAPI:
         reply_markup: dict[str, Any] | None = None,
         ephemeral_message_parameters: dict[str, Any] | None = None,
         disable_notification: bool | None = None,
+        timeout: float | None = None,
     ) -> dict[str, Any]:
         fields = _strip_none(
             {
@@ -1153,8 +1342,11 @@ class TelegramAPI:
                 "disable_notification": disable_notification,
             }
         )
-        file_tuple = await asyncio.to_thread(_load_file_input, document, "document.bin")
-        res = await self.call_multipart("sendDocument", fields, {"document": file_tuple})
+        file_part = _prepare_file_input(document, "document.bin")
+        files = {"document": file_part}
+        res = await self.call_multipart(
+            "sendDocument", fields, files, timeout=_compute_upload_timeout(files, timeout)
+        )
         return res["result"]
 
     async def send_photo(
@@ -1170,6 +1362,7 @@ class TelegramAPI:
         reply_markup: dict[str, Any] | None = None,
         ephemeral_message_parameters: dict[str, Any] | None = None,
         disable_notification: bool | None = None,
+        timeout: float | None = None,
     ) -> dict[str, Any]:
         fields = _strip_none(
             {
@@ -1184,8 +1377,11 @@ class TelegramAPI:
                 "disable_notification": disable_notification,
             }
         )
-        file_tuple = await asyncio.to_thread(_load_file_input, photo, "photo.jpg")
-        res = await self.call_multipart("sendPhoto", fields, {"photo": file_tuple})
+        file_part = _prepare_file_input(photo, "photo.jpg")
+        files = {"photo": file_part}
+        res = await self.call_multipart(
+            "sendPhoto", fields, files, timeout=_compute_upload_timeout(files, timeout)
+        )
         return res["result"]
 
     async def send_audio(
@@ -1201,6 +1397,7 @@ class TelegramAPI:
         reply_markup: dict[str, Any] | None = None,
         ephemeral_message_parameters: dict[str, Any] | None = None,
         disable_notification: bool | None = None,
+        timeout: float | None = None,
     ) -> dict[str, Any]:
         fields = _strip_none(
             {
@@ -1215,8 +1412,11 @@ class TelegramAPI:
                 "disable_notification": disable_notification,
             }
         )
-        file_tuple = await asyncio.to_thread(_load_file_input, audio, "audio.mp3")
-        res = await self.call_multipart("sendAudio", fields, {"audio": file_tuple})
+        file_part = _prepare_file_input(audio, "audio.mp3")
+        files = {"audio": file_part}
+        res = await self.call_multipart(
+            "sendAudio", fields, files, timeout=_compute_upload_timeout(files, timeout)
+        )
         return res["result"]
 
     async def send_voice(
@@ -1232,6 +1432,7 @@ class TelegramAPI:
         reply_markup: dict[str, Any] | None = None,
         ephemeral_message_parameters: dict[str, Any] | None = None,
         disable_notification: bool | None = None,
+        timeout: float | None = None,
     ) -> dict[str, Any]:
         fields = _strip_none(
             {
@@ -1246,8 +1447,11 @@ class TelegramAPI:
                 "disable_notification": disable_notification,
             }
         )
-        file_tuple = await asyncio.to_thread(_load_file_input, voice, "voice.ogg")
-        res = await self.call_multipart("sendVoice", fields, {"voice": file_tuple})
+        file_part = _prepare_file_input(voice, "voice.ogg")
+        files = {"voice": file_part}
+        res = await self.call_multipart(
+            "sendVoice", fields, files, timeout=_compute_upload_timeout(files, timeout)
+        )
         return res["result"]
 
     async def send_video(
@@ -1257,18 +1461,35 @@ class TelegramAPI:
         *,
         caption: str | None = None,
         parse_mode: str | None = None,
+        duration: int | None = None,
+        width: int | None = None,
+        height: int | None = None,
+        supports_streaming: bool | None = None,
+        thumbnail: Path | str | tuple[str, bytes, str] | None = None,
         message_thread_id: int | None = None,
         business_connection_id: str | None = None,
         reply_parameters: dict[str, Any] | None = None,
         reply_markup: dict[str, Any] | None = None,
         ephemeral_message_parameters: dict[str, Any] | None = None,
         disable_notification: bool | None = None,
+        timeout: float | None = None,
     ) -> dict[str, Any]:
+        file_part = _prepare_file_input(video, "video.mp4")
+        eff_streaming = supports_streaming
+        if eff_streaming is None and (
+            file_part[0].lower().endswith(".mp4") or file_part[2] == "video/mp4"
+        ):
+            eff_streaming = True
+
         fields = _strip_none(
             {
                 "chat_id": chat_id,
                 "caption": caption,
                 "parse_mode": parse_mode,
+                "duration": duration,
+                "width": width,
+                "height": height,
+                "supports_streaming": eff_streaming,
                 "message_thread_id": message_thread_id,
                 "business_connection_id": business_connection_id,
                 "reply_parameters": reply_parameters,
@@ -1277,8 +1498,15 @@ class TelegramAPI:
                 "disable_notification": disable_notification,
             }
         )
-        file_tuple = await asyncio.to_thread(_load_file_input, video, "video.mp4")
-        res = await self.call_multipart("sendVideo", fields, {"video": file_tuple})
+        files: dict[str, tuple[str, bytes | Path, str]] = {"video": file_part}
+        if thumbnail is not None:
+            thumb_part = _prepare_file_input(thumbnail, "thumb.jpg")
+            fields["thumbnail"] = "attach://thumb_file"
+            files["thumb_file"] = thumb_part
+
+        res = await self.call_multipart(
+            "sendVideo", fields, files, timeout=_compute_upload_timeout(files, timeout)
+        )
         return res["result"]
 
     # ------------------------------------------------------------------

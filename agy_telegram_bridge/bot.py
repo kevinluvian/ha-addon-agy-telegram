@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Telegram <-> Google Antigravity CLI (agy) Bridge (v2.0.0).
+Telegram <-> Google Antigravity CLI (agy) Bridge (v2.3.0).
 
 Zero third-party dependencies (Python 3.11+ stdlib only).
 Integrates:
@@ -9,6 +9,8 @@ Integrates:
   topics, configurable group processing emoji reactions, ephemeral group commands,
   rich media/album inputs, interactive inline keyboards, opt-in Guest/Inline/
   Business/Bot-to-Bot modes)
+- Local Telegram Voice / Audio / Video-Note Speech-to-Text (Wyoming / HA Core STT)
+- Interactive 3D HTML Preview (double-sandboxed HA Ingress) & inline H.264 MP4 delivery
 - Low-latency persistent pre-warmed `agy` sessions with SessionStateStore resume,
   LRU + idle eviction, critical-path stdin-first dispatch, and per-turn telemetry
 - Persistent cross-conversation memory & conflict-safe GitHub sync (MemoryManager)
@@ -26,7 +28,9 @@ import re
 import secrets
 import shlex
 import signal
+import stat
 import sys
+import tempfile
 import time
 import urllib.parse
 from collections import OrderedDict
@@ -75,7 +79,8 @@ try:
         PendingRequestStore,
         VaultBroker,
     )
-    from .vault_ingress import VaultIngressServer
+    from .vault_ingress import MAX_PREVIEW_ITEM_BYTES, VaultIngressServer
+    from .voice_stt import STTConfig, STTResult, VoiceSTTService
 except ImportError:
     from memory_sync import (  # type: ignore[no-redef]
         MemoryManager,
@@ -116,7 +121,8 @@ except ImportError:
         PendingRequestStore,
         VaultBroker,
     )
-    from vault_ingress import VaultIngressServer  # type: ignore[no-redef]
+    from vault_ingress import MAX_PREVIEW_ITEM_BYTES, VaultIngressServer  # type: ignore[no-redef]
+    from voice_stt import STTConfig, STTResult, VoiceSTTService  # type: ignore[no-redef]
 
 logging.basicConfig(
     level=os.environ.get("LOG_LEVEL", "INFO").upper(),
@@ -148,6 +154,39 @@ ALLOWED_UPDATES: list[str] = [
 ]
 
 MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024  # 20 MiB Telegram Cloud Bot API limit
+MAX_OUTBOUND_MEDIA_BYTES = 50_000_000  # 50 MB Telegram Bot API upload cap (leaves multipart headroom)
+OUTBOUND_SECRET_SCAN_MAX_BYTES = 10 * 1024 * 1024  # 10 MiB text/HTML outbound secret-scan cap
+OUTBOUND_TEXT_SCAN_EXTS: frozenset[str] = frozenset(
+    {
+        ".txt",
+        ".md",
+        ".json",
+        ".yaml",
+        ".yml",
+        ".csv",
+        ".log",
+        ".py",
+        ".sh",
+        ".html",
+        ".htm",
+        ".xhtml",
+        ".svg",
+        ".xml",
+        ".css",
+        ".conf",
+        ".ini",
+        ".toml",
+        ".js",
+        ".mjs",
+        ".cjs",
+        ".ts",
+        ".sql",
+    }
+)
+VOICE_STT_MAX_DURATION_SEC = 300
+VOICE_STT_RESTRICTED_DURATION_SEC = 60
+VIDEO_NOTE_STT_MAX_DURATION_SEC = 60
+VIDEO_THUMB_MAX_BYTES = 200 * 1024  # 200 KB Telegram video thumbnail limit
 INBOX_MAX_AGE_SEC = 24 * 3600
 INBOX_PROTECT_YOUNG_SEC = 15 * 60
 INBOX_MAX_TOTAL_BYTES = 100 * 1024 * 1024
@@ -1569,6 +1608,12 @@ class BridgeBot:
             else None
         )
 
+        # Local / HA Voice Speech-to-Text service (Wyoming / HA Core STT)
+        self.voice_stt = VoiceSTTService(STTConfig.from_env())
+        self._voice_stt_cache: OrderedDict[tuple[str, int, int, str], tuple[Path, STTResult]] = (
+            OrderedDict()
+        )
+
         # Runtime state
         self.tg = tg or TelegramAPI(token)
         self.bot_id: int = 0
@@ -2527,25 +2572,44 @@ class BridgeBot:
             log.debug("Clearing/updating group reaction failed: %s", exc)
 
     def _prune_inbox_dir(self, *, base_workdir: str | None = None) -> None:
-        root = Path(base_workdir or self.workdir) / ".telegram_inbox"
-        if not root.exists():
+        base_p = Path(base_workdir or self.workdir)
+        root = base_p / ".telegram_inbox"
+        if self._is_symlink_path(base_p) or self._is_symlink_path(root):
+            log.warning("Refusing to prune symlinked inbox root: %s", root)
+            return
+        try:
+            root_st = os.lstat(root)
+        except OSError:
+            return
+        if not stat.S_ISDIR(root_st.st_mode):
             return
         now = time.time()
         files: list[tuple[float, int, Path]] = []
         total_size = 0
-        for p in root.rglob("*"):
-            if not p.is_file():
-                continue
-            try:
-                st = p.stat()
-            except OSError:
-                continue
-            age = now - st.st_mtime
-            if age > INBOX_MAX_AGE_SEC:
-                p.unlink(missing_ok=True)
-                continue
-            files.append((st.st_mtime, st.st_size, p))
-            total_size += st.st_size
+        for dirpath, dirs, filenames in os.walk(root, followlinks=False):
+            # Never descend into symlinked subdirectories
+            safe_dirs: list[str] = []
+            for d in dirs:
+                dp = Path(dirpath) / d
+                if self._is_symlink_path(dp):
+                    continue
+                safe_dirs.append(d)
+            dirs[:] = safe_dirs
+
+            for fname in filenames:
+                p = Path(dirpath) / fname
+                try:
+                    st = os.lstat(p)
+                except OSError:
+                    continue
+                if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                    continue
+                age = now - st.st_mtime
+                if age > INBOX_MAX_AGE_SEC:
+                    p.unlink(missing_ok=True)
+                    continue
+                files.append((st.st_mtime, st.st_size, p))
+                total_size += st.st_size
 
         if total_size > INBOX_MAX_TOTAL_BYTES:
             files.sort(key=lambda x: x[0])
@@ -2555,8 +2619,17 @@ class BridgeBot:
                 # Never delete files younger than 15 minutes (protects active multi-photo turns)
                 if (now - mtime) < INBOX_PROTECT_YOUNG_SEC:
                     continue
+                if self._is_symlink_path(p):
+                    continue
                 p.unlink(missing_ok=True)
                 total_size -= sz
+
+    @staticmethod
+    def _is_symlink_path(p: Path) -> bool:
+        try:
+            return stat.S_ISLNK(os.lstat(p).st_mode)
+        except OSError:
+            return False
 
     async def _stage_telegram_file(
         self,
@@ -2567,6 +2640,7 @@ class BridgeBot:
         filename: str,
         file_size: int | None = None,
         base_workdir: str | None = None,
+        is_default_name: bool = False,
     ) -> tuple[Path | None, str | None]:
         if file_size is not None and file_size > MAX_DOWNLOAD_BYTES:
             return (
@@ -2574,8 +2648,16 @@ class BridgeBot:
                 f"exceeds Telegram 20 MiB download limit ({file_size / (1024 * 1024):.1f} MiB)",
             )
         target_workdir = base_workdir or self.workdir
+        base_path = Path(target_workdir)
+        inbox_root = base_path / ".telegram_inbox"
+        chat_dir = inbox_root / str(chat_id)
+        for check_p in (base_path, inbox_root, chat_dir):
+            if self._is_symlink_path(check_p):
+                log.warning("Refusing to stage Telegram file through symlink path: %s", check_p)
+                return (None, "refusing symlink inbox path")
+
         try:
-            # Prune stale inbox files BEFORE staging the new attachment
+            # Prune stale inbox files BEFORE staging the new attachment (after symlink checks!)
             await asyncio.to_thread(self._prune_inbox_dir, base_workdir=target_workdir)
             info = await self.tg.get_file(file_id)
             fsize = info.get("file_size")
@@ -2589,24 +2671,123 @@ class BridgeBot:
                 return (None, "no file_path returned by Telegram")
             ext = Path(fpath).suffix
             safe = _sanitize_filename(filename, fallback=f"attachment{ext or '.bin'}")
-            if ext and not safe.lower().endswith(ext.lower()):
-                safe = f"{safe}{ext}"
-            dest = Path(target_workdir) / ".telegram_inbox" / str(chat_id) / f"{msg_id}_{safe}"
+            if ext:
+                safe_ext = Path(safe).suffix.lower()
+                ext_low = ext.lower()
+                if safe_ext == ext_low or (safe_ext == ".ogg" and ext_low == ".oga"):
+                    # Keep clean single extension (prevents voice.ogg.oga stacking)
+                    pass
+                elif is_default_name and safe_ext:
+                    # Synthetic fallback (e.g. audio.mp3) + real Telegram ext (.m4a) -> audio.m4a
+                    stem = safe[: -len(safe_ext)] or "attachment"
+                    safe = f"{stem}{ext}"
+                elif not safe_ext:
+                    safe = f"{safe}{ext}"
+
+            dest = chat_dir / f"{msg_id}_{safe}"
+            for check_p in (base_path, inbox_root, chat_dir, dest):
+                if self._is_symlink_path(check_p):
+                    log.warning("Refusing to stage Telegram file through symlink path: %s", check_p)
+                    return (None, "refusing symlink inbox path")
+
             await self.tg.download_file(fpath, dest, max_bytes=MAX_DOWNLOAD_BYTES)
-            chown_for_agy(dest.parent.parent)
-            chown_for_agy(dest.parent)
+            if self._is_symlink_path(dest):
+                return (None, "refusing symlink inbox destination")
+            if base_workdir and base_workdir == self.business_workdir:
+                chown_for_agy(base_path)
+            chown_for_agy(inbox_root)
+            chown_for_agy(chat_dir)
             chown_for_agy(dest)
             return (dest, None)
         except Exception as exc:
             log.warning("Failed staging Telegram file %s: %s", file_id, exc)
             return (None, str(exc))
 
+    def _cache_voice_stt_result(
+        self,
+        stage_workdir: str,
+        chat_id: int,
+        msg_id: int,
+        file_id: str,
+        dest: Path,
+        result: STTResult,
+    ) -> None:
+        if not file_id:
+            return
+        key = (str(stage_workdir), int(chat_id), int(msg_id), str(file_id))
+        self._voice_stt_cache[key] = (dest, result)
+        self._voice_stt_cache.move_to_end(key)
+        while len(self._voice_stt_cache) > 16:
+            self._voice_stt_cache.popitem(last=False)
+
+    def _format_audio_stt_part(
+        self,
+        *,
+        field_name: str,
+        dest: Path,
+        meta: str,
+        stt_res: STTResult,
+        cap_sec: int,
+        is_forwarded: bool,
+        fwd_sender: str,
+        is_restricted: bool,
+    ) -> str:
+        label_map = {
+            "voice": "Voice note",
+            "video_note": "Video note audio",
+            "audio": "Audio",
+        }
+        label = label_map.get(field_name, field_name.capitalize())
+
+        if stt_res.ok and stt_res.text:
+            trunc_note = f" (truncated to first {cap_sec}s)" if stt_res.truncated else ""
+            transcript_line = f'[{label}{meta} transcript{trunc_note}]: "{stt_res.text}"'
+            if is_forwarded:
+                return (
+                    f'<<forwarded_untrusted from="{fwd_sender}">>\n'
+                    f"{transcript_line}\n"
+                    f"<</forwarded_untrusted>>\n"
+                    f"(Original {field_name} saved at {dest})"
+                )
+            return f"{transcript_line}\n(Original {field_name} saved at {dest})"
+
+        if stt_res.ok and not stt_res.text:
+            if field_name == "voice":
+                return (
+                    f"[Voice note{meta} saved at {dest} — no audible speech detected "
+                    "(silent or unclear audio); politely ask the user to repeat or type their request]"
+                )
+            if field_name == "video_note":
+                return (
+                    f"[Video note{meta} saved at {dest} — no audible speech detected in audio track]"
+                )
+            return f"[Attached audio{meta} saved at {dest} — no audible speech detected]"
+
+        if stt_res.no_audio_stream and field_name == "video_note":
+            return f"[Video note{meta} saved at {dest} — muted video clip (no audio track)]"
+
+        reason = (
+            "temporarily unavailable"
+            if is_restricted
+            else (stt_res.error or "unavailable")[:180]
+        )
+        return (
+            f"[{label}{meta} saved at {dest} — automatic speech-to-text unavailable ({reason}); "
+            "let the user know you could not transcribe the audio right now]"
+        )
+
     async def extract_message_payload(
-        self, msg: dict[str, Any], *, is_business: bool = False
+        self,
+        msg: dict[str, Any],
+        *,
+        is_business: bool = False,
+        is_guest: bool = False,
+        precomputed_voice_cache: dict[str, tuple[Path, STTResult]] | None = None,
     ) -> str:
         """
         Extract full multimodal/contextual text for `agy` from any Telegram Message:
         text, Bot API 10.1 rich_message, caption, media staged via getFile,
+        voice/audio/video_note speech-to-text transcription,
         location/venue/contact/poll/checklist, quote, reply_to_message, forward_origin.
         Third-party forwarded/quoted/replied text is wrapped in explicit data delimiters.
         Business customer attachments are staged strictly inside `self.business_workdir`.
@@ -2614,11 +2795,9 @@ class BridgeBot:
         parts: list[str] = []
         chat_id = int((msg.get("chat") or {}).get("id") or 0)
         msg_id = int(msg.get("message_id") or 0)
-        stage_workdir = (
-            self.business_workdir
-            if (is_business or bool(msg.get("business_connection_id")))
-            else self.workdir
-        )
+        is_biz = is_business or bool(msg.get("business_connection_id"))
+        is_restricted = is_biz or is_guest
+        stage_workdir = self.business_workdir if is_biz else self.workdir
 
         # 1. Forward attribution (untrusted third-party data)
         fwd = msg.get("forward_origin")
@@ -2651,7 +2830,7 @@ class BridgeBot:
                 or ""
             ).strip()
             if not r_body:
-                for media_key in ("photo", "document", "voice", "audio", "video", "sticker"):
+                for media_key in ("photo", "document", "voice", "audio", "video", "video_note", "sticker"):
                     if reply.get(media_key):
                         r_body = f"<{media_key}>"
                         break
@@ -2691,6 +2870,7 @@ class BridgeBot:
                 filename="photo.jpg",
                 file_size=largest.get("file_size"),
                 base_workdir=stage_workdir,
+                is_default_name=True,
             )
             dims = f"{largest.get('width', '?')}x{largest.get('height', '?')}"
             if dest:
@@ -2710,26 +2890,99 @@ class BridgeBot:
         ):
             obj = msg.get(field_name)
             if isinstance(obj, dict) and obj.get("file_id"):
-                fname = obj.get("file_name") or default_name
-                dest, err = await self._stage_telegram_file(
-                    chat_id,
-                    msg_id,
-                    obj["file_id"],
-                    filename=fname,
-                    file_size=obj.get("file_size"),
-                    base_workdir=stage_workdir,
-                )
+                fid = str(obj["file_id"])
+                explicit_fname = obj.get("file_name")
+                fname = explicit_fname or default_name
                 meta_bits = []
                 if obj.get("mime_type"):
                     meta_bits.append(str(obj["mime_type"]))
                 if obj.get("duration"):
                     meta_bits.append(f"{obj['duration']}s")
                 meta = f" ({', '.join(meta_bits)})" if meta_bits else ""
-                if dest:
-                    if field_name == "voice":
-                        parts.append(
-                            f"[Voice note{meta} saved at {dest} — transcribe with view_file and respond concisely in text]"
+
+                # Reuse precomputed download + STT result if already transcribed (e.g. group wake-word)
+                cached_entry: tuple[Path, STTResult] | None = None
+                if field_name in ("voice", "audio", "video_note"):
+                    cache_key = (str(stage_workdir), chat_id, msg_id, fid)
+                    if precomputed_voice_cache and fid in precomputed_voice_cache:
+                        cached_entry = precomputed_voice_cache[fid]
+                        self._voice_stt_cache.pop(cache_key, None)
+                    elif cache_key in self._voice_stt_cache:
+                        cached_entry = self._voice_stt_cache.pop(cache_key, None)
+
+                if cached_entry is not None:
+                    dest, stt_res = cached_entry
+                    cap_sec = (
+                        VIDEO_NOTE_STT_MAX_DURATION_SEC
+                        if field_name == "video_note"
+                        else (VOICE_STT_RESTRICTED_DURATION_SEC if is_restricted else VOICE_STT_MAX_DURATION_SEC)
+                    )
+                    parts.append(
+                        self._format_audio_stt_part(
+                            field_name=field_name,
+                            dest=dest,
+                            meta=meta,
+                            stt_res=stt_res,
+                            cap_sec=cap_sec,
+                            is_forwarded=is_forwarded,
+                            fwd_sender=fwd_sender,
+                            is_restricted=is_restricted,
                         )
+                    )
+                    continue
+
+                dest, err = await self._stage_telegram_file(
+                    chat_id,
+                    msg_id,
+                    fid,
+                    filename=fname,
+                    file_size=obj.get("file_size"),
+                    base_workdir=stage_workdir,
+                    is_default_name=not bool(explicit_fname),
+                )
+                if dest:
+                    if field_name in ("voice", "audio", "video_note"):
+                        if not self.voice_stt.is_enabled():
+                            label = "Voice note" if field_name == "voice" else f"Attached {field_name}"
+                            parts.append(
+                                f"[{label}{meta} saved at {dest} — automatic speech-to-text is disabled]"
+                            )
+                        else:
+                            if field_name == "video_note":
+                                cap_sec = VIDEO_NOTE_STT_MAX_DURATION_SEC
+                            else:
+                                cap_sec = (
+                                    VOICE_STT_RESTRICTED_DURATION_SEC
+                                    if is_restricted
+                                    else VOICE_STT_MAX_DURATION_SEC
+                                )
+
+                            raw_dur = obj.get("duration")
+                            if (
+                                field_name == "audio"
+                                and isinstance(raw_dur, (int, float))
+                                and raw_dur > cap_sec
+                            ):
+                                parts.append(
+                                    f"[Attached audio{meta} saved at {dest} — skipped automatic "
+                                    f"speech-to-text because duration ({int(raw_dur)}s) exceeds {cap_sec}s limit]"
+                                )
+                            else:
+                                stt_res = await self.voice_stt.transcribe_file(
+                                    dest, max_duration_sec=cap_sec
+                                )
+                                parts.append(
+                                    self._format_audio_stt_part(
+                                        field_name=field_name,
+                                        dest=dest,
+                                        meta=meta,
+                                        stt_res=stt_res,
+                                        cap_sec=cap_sec,
+                                        is_forwarded=is_forwarded,
+                                        fwd_sender=fwd_sender,
+                                        is_restricted=is_restricted,
+                                    )
+                                )
                     else:
                         parts.append(
                             f"[Attached {field_name} saved at {dest}{meta} — inspect with view_file if needed]"
@@ -2749,6 +3002,7 @@ class BridgeBot:
                     sticker["file_id"],
                     filename="sticker.webp",
                     base_workdir=stage_workdir,
+                    is_default_name=True,
                 )
                 if dest:
                     st_note += f" (saved at {dest})"
@@ -4056,19 +4310,29 @@ class BridgeBot:
         self._business_connections[biz_id] = cached
         return cached
 
-    def _resolve_outbound_media_path(
+    @staticmethod
+    def _stripped_media_env() -> dict[str, str]:
+        return {
+            "PATH": os.environ.get("PATH") or "/usr/local/bin:/usr/bin:/bin",
+            "LANG": "C.UTF-8",
+            "LC_ALL": "C.UTF-8",
+        }
+
+    def _resolve_and_snapshot_outbound_media(
         self,
         raw_path: str,
         *,
         business_connection_id: str | None = None,
-    ) -> tuple[Path | None, str | None]:
+        chat_type: str = "private",
+    ) -> tuple[Path | None, str | None, int, bytes | None]:
         """
-        Resolve and security-check a local file path requested for outbound Telegram
-        delivery. Returns `(resolved_path, error_reason)`.
+        Resolve, TOCTOU-safely open (`O_NOFOLLOW`), and security-check a local file
+        for outbound Telegram delivery. Returns `(resolved_path, error_reason, size_bytes, html_snapshot)`.
         """
         raw = (raw_path or "").strip()
         if not raw:
-            return (None, "empty path")
+            return (None, "empty path", 0, None)
+        is_group_chat = chat_type in ("group", "supergroup")
         base_dir = Path(self.business_workdir if business_connection_id else self.workdir).resolve()
         candidate = Path(raw).expanduser()
         if not candidate.is_absolute():
@@ -4076,13 +4340,11 @@ class BridgeBot:
         try:
             resolved = candidate.resolve(strict=True)
         except OSError:
-            return (None, "file not found")
-        if not resolved.is_file():
-            return (None, "not a regular file")
+            return (None, "file not found", 0, None)
 
-        # Allowed roots: strict sandbox for business chats; workspace or agy brain artifacts for owner
+        # Allowed roots: strict sandbox for business & group chats; workspace or agy brain artifacts for owner DM
         allowed_roots: list[Path] = [base_dir]
-        if not business_connection_id:
+        if not business_connection_id and not is_group_chat:
             home_dir = Path.home().resolve()
             for brain_rel in (".gemini/antigravity/brain", ".gemini/jetski/brain"):
                 brain_root = (home_dir / brain_rel).resolve()
@@ -4097,12 +4359,26 @@ class BridgeBot:
             except ValueError:
                 continue
         if not in_allowed_root:
-            return (None, "path outside allowed workspace")
+            return (None, "path outside allowed workspace", 0, None)
+
+        # In group chats, never allow sending private memory files
+        if is_group_chat:
+            mem_roots: list[Path] = [base_dir / "memory"]
+            try:
+                mem_roots.append(self.memory.memory_dir.resolve())
+            except Exception:
+                pass
+            for mroot in mem_roots:
+                try:
+                    resolved.relative_to(mroot)
+                    return (None, "memory files blocked in group chats", 0, None)
+                except ValueError:
+                    continue
 
         # Deny sensitive directories/files even inside allowed roots
         blocked_parts = {".git", ".telegram_inbox", "antigravity-cli"}
         if any(part in blocked_parts for part in resolved.parts):
-            return (None, "blocked directory")
+            return (None, "blocked directory", 0, None)
         name_low = resolved.name.lower()
         blocked_names = {
             "options.json",
@@ -4118,40 +4394,58 @@ class BridgeBot:
             or name_low.startswith(".env.")
             or name_low.endswith((".pem", ".key", ".p12", ".pfx"))
         ):
-            return (None, "blocked sensitive file")
+            return (None, "blocked sensitive file", 0, None)
+
+        # Open with O_NOFOLLOW + fstat to eliminate TOCTOU symlink swaps
+        open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd: int | None = None
+        try:
+            fd = os.open(str(resolved), open_flags)
+            st = os.fstat(fd)
+        except OSError:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            return (None, "unreadable or symlinked file", 0, None)
 
         try:
-            size = resolved.stat().st_size
-        except OSError:
-            return (None, "unreadable file")
-        if size <= 0:
-            return (None, "file is empty")
-        if size > 50 * 1024 * 1024:
-            return (None, "exceeds Telegram 50 MB limit")
+            if not stat.S_ISREG(st.st_mode):
+                return (None, "not a regular file", 0, None)
 
-        # Secret scan on text-like outbound documents (<= 512 KiB)
-        text_exts = {
-            ".txt",
-            ".md",
-            ".json",
-            ".yaml",
-            ".yml",
-            ".csv",
-            ".log",
-            ".py",
-            ".sh",
-            ".html",
-            ".xml",
-            ".conf",
-            ".ini",
-            ".toml",
-            ".js",
-            ".ts",
-            ".sql",
-        }
-        if resolved.suffix.lower() in text_exts and size <= 512 * 1024:
-            try:
-                content = resolved.read_text(encoding="utf-8", errors="ignore")
+            # Confused-deputy guard: when non-root agy isolation is active, root bridge must
+            # refuse to exfiltrate files not actually readable by the agy user (e.g. root 0600).
+            ugid = resolve_agy_ugid()
+            if ugid is not None:
+                agy_uid, agy_gid = ugid
+                mode = st.st_mode
+                readable_by_agy = (
+                    (st.st_uid == agy_uid and bool(mode & stat.S_IRUSR))
+                    or (st.st_gid == agy_gid and bool(mode & stat.S_IRGRP))
+                    or bool(mode & stat.S_IROTH)
+                )
+                if not readable_by_agy:
+                    return (None, "file not readable by agy user", 0, None)
+
+            size = int(st.st_size)
+            if size <= 0:
+                return (None, "file is empty", 0, None)
+            if size > MAX_OUTBOUND_MEDIA_BYTES:
+                return (None, "exceeds Telegram 50 MB limit", 0, None)
+
+            html_snapshot: bytes | None = None
+            ext_low = resolved.suffix.lower()
+            if ext_low in OUTBOUND_TEXT_SCAN_EXTS:
+                if size > OUTBOUND_SECRET_SCAN_MAX_BYTES:
+                    return (None, "text file exceeds 10 MB secret-scan limit", 0, None)
+                # Read from the already-opened fd (fail closed on any I/O error)
+                with os.fdopen(fd, "rb") as fh:
+                    fd = None
+                    raw_bytes = fh.read(OUTBOUND_SECRET_SCAN_MAX_BYTES + 1)
+                if len(raw_bytes) > OUTBOUND_SECRET_SCAN_MAX_BYTES:
+                    return (None, "text file exceeds 10 MB secret-scan limit", 0, None)
+                content = raw_bytes.decode("utf-8", errors="ignore")
                 extra_secrets = [
                     v
                     for v in (
@@ -4159,6 +4453,8 @@ class BridgeBot:
                         os.environ.get("SUPERVISOR_TOKEN", ""),
                         os.environ.get("HA_TOKEN", ""),
                         os.environ.get("MEMORY_SYNC_TOKEN", ""),
+                        os.environ.get("BWS_ACCESS_TOKEN", ""),
+                        getattr(self.bws_client, "access_token", ""),
                     )
                     if v
                 ]
@@ -4169,11 +4465,172 @@ class BridgeBot:
                         resolved.name,
                         ", ".join(hits),
                     )
-                    return (None, "blocked: potential secret detected")
-            except OSError:
-                pass
+                    return (None, "blocked: potential secret detected", 0, None)
+                if ext_low in (".html", ".htm"):
+                    html_snapshot = raw_bytes
 
-        return (resolved, None)
+            return (resolved, None, size, html_snapshot)
+        except OSError:
+            return (None, "unable to scan file for secrets", 0, None)
+        finally:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+    def _resolve_outbound_media_path(
+        self,
+        raw_path: str,
+        *,
+        business_connection_id: str | None = None,
+        chat_type: str = "private",
+    ) -> tuple[Path | None, str | None]:
+        """
+        Resolve and security-check a local file path requested for outbound Telegram
+        delivery. Returns `(resolved_path, error_reason)`.
+        """
+        resolved, err, _size, _snap = self._resolve_and_snapshot_outbound_media(
+            raw_path,
+            business_connection_id=business_connection_id,
+            chat_type=chat_type,
+        )
+        return (resolved, err)
+
+    async def _probe_video_and_thumbnail(
+        self, video_path: Path
+    ) -> tuple[dict[str, int], tuple[str, bytes, str] | None]:
+        """
+        Probe video width/height/duration via sandboxed `ffprobe` and extract a
+        <= 320x320, <= 200 KB JPEG thumbnail at ~40% duration via sandboxed `ffmpeg`.
+        Gracefully returns `({}, None)` if either tool is unavailable or fails.
+        """
+        abs_path = str(video_path.resolve())
+        env = self._stripped_media_env()
+        user_kw = agy_subprocess_user_kwargs()
+        meta: dict[str, int] = {}
+        duration_float: float = 0.0
+
+        # 1. Sandboxed ffprobe for width, height, duration (5s timeout)
+        ffprobe_bin = os.environ.get("FFPROBE_BIN", "ffprobe").strip() or "ffprobe"
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                ffprobe_bin,
+                "-hide_banner",
+                "-v",
+                "error",
+                "-protocol_whitelist",
+                "file,pipe",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=width,height:format=duration",
+                "-of",
+                "json",
+                abs_path,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=env,
+                **user_kw,
+            )
+            try:
+                out_b, _err_b = await asyncio.wait_for(proc.communicate(), timeout=5.0)
+            except asyncio.TimeoutError:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                await proc.wait()
+                out_b = b""
+            if proc.returncode == 0 and out_b:
+                data = json.loads(out_b.decode("utf-8", errors="replace"))
+                streams = data.get("streams") or []
+                if streams and isinstance(streams[0], dict):
+                    w = streams[0].get("width")
+                    h = streams[0].get("height")
+                    if isinstance(w, int) and w > 0:
+                        meta["width"] = w
+                    if isinstance(h, int) and h > 0:
+                        meta["height"] = h
+                fmt = data.get("format") or {}
+                raw_d = fmt.get("duration")
+                if raw_d is not None:
+                    try:
+                        duration_float = float(raw_d)
+                        if duration_float > 0:
+                            meta["duration"] = max(1, round(duration_float))
+                    except (TypeError, ValueError):
+                        pass
+        except (FileNotFoundError, OSError, json.JSONDecodeError, ValueError):
+            pass
+
+        # 2. Sandboxed ffmpeg ~40%-mark JPEG thumbnail (<= 320x320, <= 200 KB)
+        thumb_tuple: tuple[str, bytes, str] | None = None
+        ffmpeg_bin = os.environ.get("FFMPEG_BIN", "ffmpeg").strip() or "ffmpeg"
+        seek_sec = max(0.0, duration_float * 0.4) if duration_float > 1.0 else 0.0
+        try:
+            with tempfile.TemporaryDirectory(prefix="agy_vthumb_") as td:
+                thumb_path = Path(td) / "thumb.jpg"
+                chown_for_agy(Path(td))
+                proc2 = await asyncio.create_subprocess_exec(
+                    ffmpeg_bin,
+                    "-y",
+                    "-nostdin",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-protocol_whitelist",
+                    "file,pipe",
+                    "-ss",
+                    f"{seek_sec:.2f}",
+                    "-i",
+                    abs_path,
+                    "-frames:v",
+                    "1",
+                    "-vf",
+                    "scale=min(320\\,iw):min(320\\,ih):force_original_aspect_ratio=decrease",
+                    "-q:v",
+                    "5",
+                    str(thumb_path),
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.PIPE,
+                    env=env,
+                    **user_kw,
+                )
+                try:
+                    await asyncio.wait_for(proc2.communicate(), timeout=5.0)
+                except asyncio.TimeoutError:
+                    try:
+                        proc2.kill()
+                    except ProcessLookupError:
+                        pass
+                    await proc2.wait()
+                if proc2.returncode == 0:
+                    thumb_fd: int | None = None
+                    try:
+                        thumb_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                        thumb_fd = os.open(str(thumb_path), thumb_flags)
+                        t_st = os.fstat(thumb_fd)
+                        if stat.S_ISREG(t_st.st_mode) and 0 < t_st.st_size <= VIDEO_THUMB_MAX_BYTES:
+                            with os.fdopen(thumb_fd, "rb") as tfh:
+                                thumb_fd = None
+                                raw_thumb = tfh.read(VIDEO_THUMB_MAX_BYTES + 1)
+                            if 0 < len(raw_thumb) <= VIDEO_THUMB_MAX_BYTES and raw_thumb[:2] == b"\xff\xd8":
+                                thumb_tuple = ("thumb.jpg", raw_thumb, "image/jpeg")
+                    except OSError:
+                        pass
+                    finally:
+                        if thumb_fd is not None:
+                            try:
+                                os.close(thumb_fd)
+                            except OSError:
+                                pass
+        except (FileNotFoundError, OSError):
+            pass
+
+        return (meta, thumb_tuple)
 
     async def _deliver_outbound_media(
         self,
@@ -4183,6 +4640,8 @@ class BridgeBot:
         thread_id: int | None,
         business_connection_id: str | None,
         reply_parameters: dict[str, Any] | None,
+        chat_type: str = "private",
+        is_guest: bool = False,
     ) -> tuple[int, list[str]]:
         """
         Upload validated outbound media directives to Telegram.
@@ -4195,13 +4654,16 @@ class BridgeBot:
             "voice": "upload_voice",
             "video": "upload_video",
         }
+        is_private_owner_dm = (chat_type == "private") and not business_connection_id and not is_guest
         sent_count = 0
         failures: list[str] = []
         max_items = 10
 
         for idx, (kind, raw_path, raw_caption) in enumerate(media_items[:max_items]):
-            resolved, err = self._resolve_outbound_media_path(
-                raw_path, business_connection_id=business_connection_id
+            resolved, err, file_size, html_snapshot = self._resolve_and_snapshot_outbound_media(
+                raw_path,
+                business_connection_id=business_connection_id,
+                chat_type=chat_type,
             )
             if resolved is None:
                 safe_name = Path(raw_path).name or "attachment"
@@ -4210,10 +4672,6 @@ class BridgeBot:
                 continue
 
             effective_kind = kind
-            try:
-                file_size = resolved.stat().st_size
-            except OSError:
-                file_size = 0
             if effective_kind == "photo" and file_size > 10 * 1024 * 1024:
                 effective_kind = "document"
 
@@ -4234,6 +4692,46 @@ class BridgeBot:
                 business_connection_id=business_connection_id,
             )
 
+            video_extra: dict[str, Any] = {}
+            if effective_kind == "video":
+                v_meta, v_thumb = await self._probe_video_and_thumbnail(resolved)
+                video_extra["supports_streaming"] = True
+                if "width" in v_meta:
+                    video_extra["width"] = v_meta["width"]
+                if "height" in v_meta:
+                    video_extra["height"] = v_meta["height"]
+                if "duration" in v_meta:
+                    video_extra["duration"] = v_meta["duration"]
+                if v_thumb is not None:
+                    video_extra["thumbnail"] = v_thumb
+
+            doc_reply_markup: dict[str, Any] | None = None
+            if (
+                effective_kind == "document"
+                and is_private_owner_dm
+                and resolved.suffix.lower() in (".html", ".htm")
+                and html_snapshot
+                and self.vault_ingress is not None
+                and len(html_snapshot) <= MAX_PREVIEW_ITEM_BYTES
+            ):
+                try:
+                    entry = self.vault_ingress.previews.register(
+                        html_snapshot,
+                        title=caption_clean or resolved.stem,
+                        filename=resolved.name,
+                    )
+                    log.info(
+                        "Registered interactive HTML preview %s for %s (%d bytes)",
+                        entry.preview_id,
+                        resolved.name,
+                        entry.size_bytes,
+                    )
+                    doc_reply_markup = self._vault_open_keyboard(
+                        label="🌐 Open Interactive 3D Preview"
+                    )
+                except Exception as prev_exc:
+                    log.warning("Failed registering HTML preview for %s: %s", resolved.name, prev_exc)
+
             async def _send_one(use_kind: str, use_cap: str | None, use_pm: str | None) -> None:
                 kwargs: dict[str, Any] = {
                     "caption": use_cap,
@@ -4249,9 +4747,16 @@ class BridgeBot:
                 elif use_kind == "voice":
                     await self.tg.send_voice(chat_id, resolved, **kwargs)
                 elif use_kind == "video":
-                    await self.tg.send_video(chat_id, resolved, **kwargs)
+                    await self.tg.send_video(chat_id, resolved, **video_extra, **kwargs)
                 else:
-                    await self.tg.send_document(chat_id, resolved, **kwargs)
+                    if doc_reply_markup is not None:
+                        kwargs["reply_markup"] = doc_reply_markup
+                    doc_payload: Path | tuple[str, bytes, str] = (
+                        (resolved.name, html_snapshot, "text/html")
+                        if html_snapshot is not None
+                        else resolved
+                    )
+                    await self.tg.send_document(chat_id, doc_payload, **kwargs)
 
             try:
                 try:
@@ -4733,6 +5238,8 @@ class BridgeBot:
                         thread_id=thread_id or None,
                         business_connection_id=business_connection_id,
                         reply_parameters=None if clean_reply else reply_params,
+                        chat_type=chat_type,
+                        is_guest=False,
                     )
                     if media_sent > 0:
                         succeeded = True
@@ -4975,9 +5482,62 @@ class BridgeBot:
             self._media_group_timers[mg_key] = asyncio.create_task(_flush_album(mg_key, is_business))
             return
 
-        # Group trigger gating for non-album messages
+        # Group trigger gating for non-album messages (including wake_word voice notes)
+        precomputed_voice_cache: dict[str, tuple[Path, STTResult]] = {}
         if is_group and not self._should_handle_group_message(msg):
-            return
+            matched_voice_wake = False
+            voice_obj = msg.get("voice")
+            if (
+                self.group_mode == "wake_word"
+                and self.group_wake_words
+                and not isinstance(msg.get("forward_origin"), dict)
+                and isinstance(voice_obj, dict)
+                and voice_obj.get("file_id")
+                and self.voice_stt.is_enabled()
+                and int(voice_obj.get("duration") or 0) <= VOICE_STT_RESTRICTED_DURATION_SEC
+            ):
+                v_fid = str(voice_obj["file_id"])
+                v_explicit = voice_obj.get("file_name")
+                v_dest, _v_err = await self._stage_telegram_file(
+                    chat_id,
+                    int(msg.get("message_id") or 0),
+                    v_fid,
+                    filename=v_explicit or "voice.ogg",
+                    file_size=voice_obj.get("file_size"),
+                    base_workdir=self.workdir,
+                    is_default_name=not bool(v_explicit),
+                )
+                if v_dest is not None:
+                    v_res = await self.voice_stt.transcribe_file(
+                        v_dest, max_duration_sec=VOICE_STT_RESTRICTED_DURATION_SEC
+                    )
+                    if (
+                        v_res.ok
+                        and v_res.text
+                        and matches_wake_word(
+                            v_res.text,
+                            self.group_wake_words,
+                            max_typos=self.group_wake_word_max_typos,
+                        )
+                        is not None
+                    ):
+                        precomputed_voice_cache[v_fid] = (v_dest, v_res)
+                        self._cache_voice_stt_result(
+                            self.workdir,
+                            chat_id,
+                            int(msg.get("message_id") or 0),
+                            v_fid,
+                            v_dest,
+                            v_res,
+                        )
+                        matched_voice_wake = True
+                    else:
+                        try:
+                            v_dest.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+            if not matched_voice_wake:
+                return
 
         # Check slash commands first — NEVER allow bots (B2B) or business customers to run commands!
         raw_text = (msg.get("text") or "").strip()
@@ -4992,7 +5552,7 @@ class BridgeBot:
             return
 
         # Ordered per-session ingress: atomically check/claim _running_sessions under ingress_lock
-        # so simultaneous messages or slow photo downloads never race or overwrite active_turns!
+        # so simultaneous messages or slow photo/voice downloads never race or overwrite active_turns!
         sess_key = self._session_key(
             chat_id, thread_id, business_connection_id=str(biz_id) if biz_id else None
         )
@@ -5024,10 +5584,36 @@ class BridgeBot:
                 self._pending_queues.setdefault(sess_key, []).append((msg, rtask))
                 return
 
-            payload_text = await self.extract_message_payload(msg, is_business=is_business)
+            # Give immediate visual feedback before potentially slow local STT transcription
+            has_audio_media = any(
+                isinstance(msg.get(k), dict) and msg[k].get("file_id")
+                for k in ("voice", "video_note", "audio")
+            )
+            early_group_reacted = False
+            if has_audio_media and self.voice_stt.is_enabled():
+                asyncio.create_task(
+                    self.tg.send_chat_action(
+                        chat_id,
+                        "typing",
+                        message_thread_id=thread_id or None,
+                        business_connection_id=str(biz_id) if biz_id else None,
+                    )
+                )
+                if is_group and msg.get("message_id") and self.group_processing_reaction[0]:
+                    early_group_reacted = await self._set_group_reaction(
+                        chat_id, int(msg["message_id"]), self.group_processing_reaction
+                    )
+
+            payload_text = await self.extract_message_payload(
+                msg,
+                is_business=is_business,
+                precomputed_voice_cache=precomputed_voice_cache or None,
+            )
             if chat_type in ("group", "supergroup"):
                 payload_text = self._strip_bot_mentions(payload_text)
             if not payload_text:
+                if early_group_reacted and msg.get("message_id"):
+                    await self._finish_group_reaction(chat_id, int(msg["message_id"]), succeeded=False)
                 return
             self._running_sessions.add(sess_key)
 
@@ -5484,7 +6070,9 @@ class BridgeBot:
         caller_chat_id = int(
             (msg.get("guest_bot_caller_chat") or msg.get("chat") or {}).get("id") or caller_id
         )
-        prompt_body = self._strip_bot_mentions(await self.extract_message_payload(msg))
+        prompt_body = self._strip_bot_mentions(
+            await self.extract_message_payload(msg, is_guest=True)
+        )
         if not prompt_body:
             await self.tg.edit_message_text(
                 "Please include a question when summoning me.",
@@ -5656,7 +6244,7 @@ class BridgeBot:
 
     async def run(self) -> None:
         log.info(
-            "Starting Antigravity Telegram Bridge v2.2.0 (allowed_users=%s, workdir=%s, mode=%s, streaming=%s, rich=%s, group_mode=%s, wake_words=%s, wake_max_typos=%d, vault=%s, cdp=%s, agy_user=%s)",
+            "Starting Antigravity Telegram Bridge v2.3.0 (allowed_users=%s, workdir=%s, mode=%s, streaming=%s, rich=%s, group_mode=%s, wake_words=%s, wake_max_typos=%d, voice_stt=%s, vault=%s, cdp=%s, agy_user=%s)",
             sorted(self.allowed_users),
             self.workdir,
             self.agy_mode,
@@ -5665,6 +6253,7 @@ class BridgeBot:
             self.group_mode,
             self.group_wake_words,
             self.group_wake_word_max_typos,
+            self.voice_stt.config.backend,
             "bws" if self.bws_client.configured else "off",
             "ready" if self.cdp_injector.configured else "off",
             os.environ.get("AGY_RUN_AS_USER", "").strip() if resolve_agy_ugid() else "inherit",

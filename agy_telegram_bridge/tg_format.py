@@ -8,6 +8,7 @@ Zero third-party dependencies (Python 3.11+ stdlib only).
 from __future__ import annotations
 
 import re
+import urllib.parse
 from typing import Any
 
 # Official Telegram Bot API 10.5 standard ReactionTypeEmoji whitelist (73 emojis).
@@ -1082,6 +1083,7 @@ def _clean_media_target(raw_target: str) -> str:
         # Handle file://localhost/path
         if target.lower().startswith("localhost/"):
             target = target[len("localhost") :]
+        target = urllib.parse.unquote(target)
     return target.strip()
 
 

@@ -118,6 +118,12 @@ export BWS_SERVER_URL="$(read_opt bws_server_url "")"
 export CHROMIUM_CDP_URL="$(read_opt chromium_cdp_url "")"
 export CHROMIUM_ADDON_SLUG="$(read_opt chromium_addon_slug "")"
 
+# Inbound Voice STT (Wyoming Whisper / Home Assistant Core /api/stt)
+export VOICE_STT_BACKEND="$(read_opt voice_stt_backend "auto")"
+export VOICE_STT_ENGINE="$(read_opt voice_stt_engine "")"
+export VOICE_STT_LANGUAGE="$(read_opt voice_stt_language "")"
+export VOICE_STT_WYOMING_HOST="$(read_opt voice_stt_wyoming_host "")"
+
 # Sync or remove managed local Home Assistant skill (Audit P1 #24: remove when disabled)
 SKILL_DIR="${HOME}/.gemini/skills/home-assistant"
 if [ "${ENABLE_HA_SKILL}" = "true" ]; then
@@ -135,6 +141,14 @@ if [ -f "${APP_DIR}/vault_skill.md" ]; then
   mkdir -p "${VAULT_SKILL_DIR}"
   cp "${APP_DIR}/vault_skill.md" "${VAULT_SKILL_DIR}/SKILL.md"
   echo "[run.sh] Synced Secure Vault skill to ${VAULT_SKILL_DIR}/SKILL.md"
+fi
+
+# Sync managed Interactive Media skill (3D HTML guides, MP4 timelapse rendering & outbound Telegram media)
+MEDIA_SKILL_DIR="${HOME}/.gemini/skills/interactive-media"
+if [ -f "${APP_DIR}/media_skill.md" ]; then
+  mkdir -p "${MEDIA_SKILL_DIR}"
+  cp "${APP_DIR}/media_skill.md" "${MEDIA_SKILL_DIR}/SKILL.md"
+  echo "[run.sh] Synced Interactive Media skill to ${MEDIA_SKILL_DIR}/SKILL.md"
 fi
 
 # Seed baseline memory files if absent so AGENTS.md includes never dangle before bot.py starts
