@@ -1455,6 +1455,176 @@ class TestVaultBrokerCdpIngressAndZeroLeak(unittest.IsolatedAsyncioTestCase):
         finally:
             await cdp.stop()
 
+    async def test_v231_update_domains_silent_csv_save_and_ui_features(self) -> None:
+        """Verify /api/vault/update-domains preserves secret values, silent CSV saves skip DM spam, and UI/skill support host:port & Chrome picker."""
+        tok = "0.11111111-2222-3333-4444-555555555555.SYNTHETIC_TOK_V231:SYNTHETIC_KEY_V231"
+        saved_events: list[tuple[object, dict]] = []
+
+        async def _on_saved(req, meta) -> None:
+            saved_events.append((req, dict(meta)))
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            fake_bws = _write_fake_bws(td_p, td_p / "bws_v231.json", name="fake_bws_v231")
+            bws = vault_broker.BwsClient(access_token=tok, project_id="proj-1", bws_bin=fake_bws)
+            broker = vault_broker.VaultBroker(
+                bws=bws,
+                cdp=vault_broker.CdpCredentialInjector(""),
+                on_secret_saved=_on_saved,
+            )
+            ingress_port = _find_free_port()
+            ingress = vault_ingress.VaultIngressServer(
+                broker, listen_host="127.0.0.1", listen_port=ingress_port
+            )
+            await ingress.start()
+            try:
+                async def _post(path: str, obj: dict, extra_headers: str = "") -> tuple[int, dict]:
+                    raw_body = json.dumps(obj).encode("utf-8")
+                    r, w = await asyncio.open_connection("127.0.0.1", ingress_port)
+                    w.write(
+                        (
+                            f"POST {path} HTTP/1.1\r\n"
+                            f"Host: 127.0.0.1:{ingress_port}\r\n"
+                            f"Content-Type: application/json\r\n"
+                            f"Content-Length: {len(raw_body)}\r\n"
+                            f"{extra_headers}"
+                            f"Connection: close\r\n\r\n"
+                        ).encode("utf-8")
+                        + raw_body
+                    )
+                    await w.drain()
+                    raw_resp = (await r.read()).decode("utf-8")
+                    w.close()
+                    await w.wait_closed()
+                    head, body_txt = raw_resp.split("\r\n\r\n", 1)
+                    code = int(head.splitlines()[0].split()[1])
+                    return code, json.loads(body_txt)
+
+                # 1. Create a login initially pinned to a bare local IP with TOTP + PIN
+                code, created = await _post(
+                    "/api/vault/save",
+                    {
+                        "key": "login/media-indexer",
+                        "label": "Media Indexer",
+                        "domains": "192.168.1.50",
+                        "username": "admin",
+                        "password": "SYNTHETIC_KEEP_ME_INTACT",
+                        "totp_secret": "JBSWY3DPEHPK3PXP",
+                        "pin": "246810",
+                    },
+                )
+                self.assertEqual(code, 200)
+                self.assertTrue(created["ok"])
+                self.assertEqual(created["domains"], ["192.168.1.50"])
+                self.assertEqual(len(saved_events), 1)
+                sid = created["id"]
+
+                # 2. Update pinned domains to exact host:port without touching password/TOTP/PIN
+                code2, upd = await _post(
+                    "/api/vault/update-domains",
+                    {"id": sid, "domains": "192.168.1.50:9696"},
+                )
+                self.assertEqual(code2, 200)
+                self.assertTrue(upd["ok"])
+                self.assertEqual(upd["domains"], ["192.168.1.50:9696"])
+                self.assertTrue(upd["has_totp"])
+                self.assertTrue(upd["has_pin"])
+                self.assertEqual(upd["label"], "Media Indexer")
+                # Confirm underlying credentials are 100% intact and port pinning is strict
+                meta_after, secret_after = await bws.get_login_for_injection("login/media-indexer")
+                self.assertEqual(meta_after["domains"], ["192.168.1.50:9696"])
+                self.assertEqual(secret_after["username"], "admin")
+                self.assertEqual(secret_after["password"], "SYNTHETIC_KEEP_ME_INTACT")
+                self.assertEqual(secret_after["totp_secret"], "JBSWY3DPEHPK3PXP")
+                self.assertEqual(secret_after["pin"], "246810")
+                self.assertTrue(
+                    vault_broker.is_url_allowed_for_domains(
+                        "http://192.168.1.50:9696/login", meta_after["domains"]
+                    )
+                )
+                self.assertFalse(
+                    vault_broker.is_url_allowed_for_domains(
+                        "http://192.168.1.50:8989/login", meta_after["domains"]
+                    )
+                )
+
+                # 3. Validation & CSRF checks on /api/vault/update-domains
+                code_bad_id, _ = await _post(
+                    "/api/vault/update-domains", {"id": "../bad", "domains": "example.com"}
+                )
+                self.assertEqual(code_bad_id, 400)
+                code_bad_dom, _ = await _post(
+                    "/api/vault/update-domains", {"id": sid, "domains": "*.example.com"}
+                )
+                self.assertEqual(code_bad_dom, 400)
+                code_csrf, _ = await _post(
+                    "/api/vault/update-domains",
+                    {"id": sid, "domains": "example.com"},
+                    extra_headers="Origin: null\r\n",
+                )
+                self.assertEqual(code_csrf, 403)
+
+                # 4. Silent CSV batch save skips on_secret_saved when request_id is empty
+                saved_events.clear()
+                code_s, res_s = await _post(
+                    "/api/vault/save",
+                    {
+                        "key": "login/csv-imported",
+                        "label": "CSV Service",
+                        "domains": "192.168.1.50:8080",
+                        "username": "user1",
+                        "password": "SYNTHETIC_CSV_PASSWORD",
+                        "silent": True,
+                    },
+                )
+                self.assertEqual(code_s, 200)
+                self.assertTrue(res_s["ok"])
+                self.assertEqual(res_s["domains"], ["192.168.1.50:8080"])
+                self.assertEqual(len(saved_events), 0)
+
+                # Pending request ALWAYS fires on_secret_saved even if silent=True
+                req = broker.pending.create(
+                    chat_id=100,
+                    thread_id=0,
+                    key="login/pending-site",
+                    label="Pending Site",
+                    domains=["portal.example.com"],
+                )
+                code_p, res_p = await _post(
+                    "/api/vault/save",
+                    {
+                        "request_id": req.request_id,
+                        "key": "login/pending-site",
+                        "label": "Pending Site",
+                        "domains": "portal.example.com",
+                        "username": "alice",
+                        "password": "SYNTHETIC_PENDING_PW",
+                        "silent": True,
+                    },
+                )
+                self.assertEqual(code_p, 200)
+                self.assertTrue(res_p["ok"])
+                self.assertEqual(len(saved_events), 1)
+            finally:
+                await ingress.stop()
+
+        # 5. Vault UI & vault_skill.md content invariants (host:port chips, Chrome picker, zero web storage)
+        html = vault_ingress.VAULT_UI_HTML
+        self.assertIn('autocomplete="username"', html)
+        self.assertIn('autocomplete="current-password"', html)
+        self.assertIn('id="open-tab-chips"', html)
+        self.assertIn('id="csv-import-card"', html)
+        self.assertIn("./api/vault/update-domains", html)
+        self.assertIn("tabMatchesDomainEntry", html)
+        self.assertNotIn("localStorage", html)
+        self.assertNotIn("sessionStorage", html)
+
+        skill_text = (
+            Path(__file__).resolve().parent.parent / "agy_telegram_bridge" / "vault_skill.md"
+        ).read_text(encoding="utf-8")
+        self.assertIn("host:port", skill_text)
+        self.assertIn("192.168.1.50:9696", skill_text)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -111,7 +111,7 @@ class TestConfigYamlAndParity(unittest.TestCase):
         self.run_text = RUN_SH.read_text(encoding="utf-8")
 
     def test_config_yaml_metadata_and_shutdown_timeout(self) -> None:
-        self.assertEqual(self.cfg["version"], "2.3.0")
+        self.assertEqual(self.cfg["version"], "2.3.1")
         self.assertEqual(self.cfg["slug"], "agy_telegram_bridge")
         self.assertEqual(self.cfg["arch"], ["aarch64", "amd64"])
         self.assertTrue(self.cfg["homeassistant_api"])
@@ -724,8 +724,8 @@ class TestPersonasAndPublicPrivacy(unittest.TestCase):
         self.assertIn("--no-verify", ha_skill)
         self.assertIn("memory/topics/home.md", ha_skill)
 
-        # README, skills & personas match v2.3.0
-        self.assertIn("v2.3.0", readme)
+        # README, skills & personas match v2.3.1
+        self.assertIn("v2.3.1", readme)
         self.assertIn("turn_timeout_sec", readme)
         self.assertIn("group_wake_words", readme)
         self.assertIn("group_wake_word_max_typos", readme)

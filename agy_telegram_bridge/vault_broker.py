@@ -726,6 +726,82 @@ class BwsClient:
         log.info("[vault] deleted Bitwarden secret id=%s", sid)
         return True
 
+    async def update_domains(
+        self,
+        secret_id: str,
+        domains: list[str] | str,
+        *,
+        label: str | None = None,
+    ) -> dict[str, Any]:
+        """
+        Update pinned `domains` (and optional `label`) on an existing Bitwarden secret
+        without modifying or re-entering its username, password, TOTP, or PIN.
+        """
+        if not self.configured:
+            raise BwsError("Bitwarden Secrets Manager is not configured.")
+        sid = (secret_id or "").strip()
+        if not re.fullmatch(r"[0-9a-fA-F-]{8,64}", sid):
+            raise ValueError("Invalid secret ID.")
+        norm_domains = normalize_domains(domains)
+        if not norm_domains:
+            raise ValueError(
+                "At least one valid allowed domain is required (e.g. example.com or 192.168.1.50:9696)."
+            )
+
+        async with self._lock:
+            existing = await self._run_bws(["secret", "list", self.project_id])
+            current_raw: dict[str, Any] | None = None
+            if isinstance(existing, list):
+                for item in existing:
+                    if isinstance(item, dict) and str(item.get("id") or "") == sid:
+                        current_raw = item
+                        break
+            if current_raw is None:
+                raise BwsError(f"Secret {sid!r} not found in configured Bitwarden project.")
+
+            cur_meta = _metadata_only_record(current_raw)
+            new_label = (
+                label.strip()[:120]
+                if (label is not None and label.strip())
+                else str(cur_meta.get("label") or cur_meta["key"].removeprefix("login/"))
+            )
+            note_json = json.dumps(
+                {
+                    "label": new_label,
+                    "domains": norm_domains,
+                    "has_totp": bool(cur_meta.get("has_totp")),
+                    "has_pin": bool(cur_meta.get("has_pin")),
+                    "source": "ha-vault-ui",
+                },
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+            try:
+                saved = await self._run_bws(
+                    ["secret", "edit", "--note", note_json, sid]
+                )
+            except BwsError as exc:
+                err_low = str(exc).lower()
+                if "404" in err_low or "resource not found" in err_low:
+                    friendly = await self._explain_404_unlocked(
+                        str(exc), action="update metadata on a secret in"
+                    )
+                    raise BwsError(friendly) from exc
+                raise
+
+        meta = _metadata_only_record(
+            saved
+            if isinstance(saved, dict)
+            else {"id": sid, "key": cur_meta["key"], "note": note_json}
+        )
+        meta["updated"] = True
+        log.info(
+            "[vault] updated pinned domains on Bitwarden secret key=%s domains=%s",
+            meta["key"],
+            meta["domains"],
+        )
+        return meta
+
 
 # ---------------------------------------------------------------------------
 # Pending Credential & One-Time Code Requests (in-memory only, auto-expiring)
@@ -1715,6 +1791,7 @@ class VaultBroker:
         totp_secret: str = "",
         pin: str = "",
         request_id: str = "",
+        notify: bool = True,
     ) -> dict[str, Any]:
         """Save credentials from the HA Ingress UI straight to Bitwarden (zero logging)."""
         norm_domains = normalize_domains(domains)
@@ -1728,12 +1805,28 @@ class VaultBroker:
             pin=pin,
         )
         req = self.pending.consume(request_id) if request_id else None
-        if self.on_secret_saved is not None:
+        # Always notify when fulfilling a pending agent request; allow silent batch CSV imports otherwise.
+        if self.on_secret_saved is not None and (notify or req is not None):
             try:
                 await self.on_secret_saved(req, meta)
             except Exception as exc:
                 log.warning("[vault] Post-save callback failed: %s", exc)
         return meta
+
+    async def update_domains_from_ui(
+        self,
+        *,
+        secret_id: str,
+        domains: str | list[str],
+        label: str | None = None,
+    ) -> dict[str, Any]:
+        """Update pinned allowed domains (e.g. adding :port) on an existing Bitwarden secret."""
+        norm_domains = normalize_domains(domains)
+        return await self.bws.update_domains(
+            secret_id=secret_id,
+            domains=norm_domains,
+            label=label,
+        )
 
     async def inject_otp_from_ui(
         self,

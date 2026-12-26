@@ -370,6 +370,44 @@ VAULT_UI_HTML = """<!doctype html>
       font-size: 12px; color: var(--muted); line-height: 1.45;
       border-left: 3px solid var(--ok); padding-left: 10px; margin-top: 8px;
     }
+    .chip-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; align-items: center; }
+    .chip-label { font-size: 11px; color: var(--muted); }
+    .chip {
+      appearance: none; border: 1px solid var(--border); background: var(--card-2);
+      color: var(--text); padding: 3px 8px; border-radius: 999px;
+      font-size: 11px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      cursor: pointer; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+    .chip:hover { border-color: var(--accent); color: #fff; }
+    .pill-warn {
+      border-color: rgba(245, 158, 11, 0.55); color: #fde68a;
+      background: rgba(245, 158, 11, 0.14); font-size: 11px; padding: 2px 7px;
+    }
+    .dom-edit-box {
+      margin-top: 8px; padding: 8px 10px; border-radius: 8px;
+      background: var(--card-2); border: 1px solid var(--border);
+    }
+    .dom-edit-row { display: flex; gap: 6px; align-items: center; }
+    .dom-edit-row input { flex: 1 1 auto; padding: 7px 9px; font-size: 13px; }
+    .csv-controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 10px; }
+    .csv-controls input[type="text"] { flex: 1 1 180px; padding: 7px 10px; font-size: 13px; }
+    .csv-file-input {
+      width: 100%; padding: 8px; border-radius: 8px; border: 1px dashed var(--border);
+      background: var(--bg); color: var(--muted); font-size: 13px; margin-top: 8px;
+    }
+    .csv-list {
+      margin-top: 10px; max-height: 320px; overflow-y: auto;
+      border: 1px solid var(--border); border-radius: 8px; background: var(--bg);
+    }
+    .csv-row {
+      display: grid; grid-template-columns: auto 1fr; gap: 8px; align-items: start;
+      padding: 8px 10px; border-top: 1px solid var(--border); font-size: 12px;
+    }
+    .csv-row:first-child { border-top: 0; }
+    .csv-row input[type="checkbox"] { margin-top: 3px; width: auto; accent-color: var(--accent); }
+    .csv-fields { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-top: 5px; }
+    .csv-fields input { padding: 5px 7px; font-size: 12px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    @media (max-width: 560px) { .csv-fields { grid-template-columns: 1fr; } }
   </style>
 </head>
 <body>
@@ -454,28 +492,33 @@ VAULT_UI_HTML = """<!doctype html>
 
           <div class="card">
             <h2 id="form-title">Save Login to Bitwarden</h2>
-            <form id="vault-form" autocomplete="off">
+            <form id="vault-form">
               <input type="hidden" id="f-req-id" value="" />
               <label for="f-label">Service Name / Label</label>
-              <input id="f-label" type="text" placeholder="e.g. Utility Portal" autocomplete="off" autocorrect="off" spellcheck="false" required />
+              <input id="f-label" type="text" placeholder="e.g. Utility Portal or Media Indexer" autocomplete="off" autocorrect="off" spellcheck="false" required />
 
               <label for="f-key">Secret Key (auto-prefixed with login/)</label>
               <input id="f-key" type="text" placeholder="e.g. login/utility-portal" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" required />
 
-              <label for="f-domains">Allowed Browser Domain(s) — Domain Pinning</label>
-              <input id="f-domains" type="text" placeholder="e.g. portal.example.com" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" required />
+              <label for="f-domains">Allowed Browser Domain(s) — Domain &amp; Port Pinning</label>
+              <input id="f-domains" type="text" placeholder="e.g. portal.example.com or 192.168.1.50:9696" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" required />
+              <div id="open-tab-chips" class="chip-row" style="display:none;"></div>
+              <div id="domains-port-hint" class="msg warn" style="margin-top:6px;"></div>
               <div class="hint">
-                Required: Chromium blind auto-fill (<code>vault-fill</code>) will ONLY inject this login on these domains or their subdomains.
+                Required: Chromium blind auto-fill (<code>vault-fill</code>) ONLY injects this login on these domains/subdomains, and enforces exact <code>:port</code> whenever <code>host:port</code> is set (recommended for local IP / self-hosted services).
               </div>
 
               <label for="f-user">Username / Email</label>
-              <input id="f-user" type="text" placeholder="user@example.com" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" required />
+              <input id="f-user" name="username" type="text" placeholder="user@example.com" autocomplete="username" autocorrect="off" autocapitalize="off" spellcheck="false" required />
 
               <label for="f-pass">Password</label>
               <div class="pw-row">
-                <input id="f-pass" type="password" placeholder="Enter password" autocomplete="new-password" autocorrect="off" autocapitalize="off" spellcheck="false" required />
+                <input id="f-pass" name="password" type="password" placeholder="Enter or pick from Chrome Password Manager" autocomplete="current-password" autocorrect="off" autocapitalize="off" spellcheck="false" required />
                 <button id="btn-toggle-pw" class="btn" type="button" title="Show/Hide">Show</button>
                 <button id="btn-gen-pw" class="btn" type="button" title="Generate strong password">Generate</button>
+              </div>
+              <div class="hint">
+                Tip: On Chrome / mobile keyboards, tap the key icon to autofill a saved Chrome Secure Password directly, or click <strong>Generate</strong> for a new one.
               </div>
 
               <details>
@@ -497,6 +540,31 @@ VAULT_UI_HTML = """<!doctype html>
           <div class="card">
             <h2>Saved Logins (Metadata Only)</h2>
             <div id="secrets-list" class="hint">Loading…</div>
+          </div>
+
+          <div class="card">
+            <details id="csv-import-card">
+              <summary style="margin-top:0; font-size:14px; font-weight:600; color:var(--text);">📥 Import Selected Logins from Chrome Password CSV</summary>
+              <div class="hint" style="margin-top:8px;">
+                Export from Chrome (<code>chrome://password-manager/settings</code> → Export passwords), select the CSV here, and check <strong>only</strong> the sites you want your bot to access.
+                Parsed 100% locally in your browser (never uploaded as a file or logged), preserves exact <code>host:port</code> pinning, and wipes passwords from browser memory immediately after import. Delete the exported CSV from your device once done.
+              </div>
+              <input id="csv-file" class="csv-file-input" type="file" accept=".csv,text/csv" />
+              <div id="csv-panel" style="display:none;">
+                <div class="csv-controls">
+                  <input id="csv-search" type="text" placeholder="Filter by site, domain, or username…" autocomplete="off" />
+                  <button id="btn-csv-sel-vis" class="btn btn-sm" type="button">Select Visible</button>
+                  <button id="btn-csv-sel-none" class="btn btn-sm" type="button">Clear Selection</button>
+                  <button id="btn-csv-wipe" class="btn btn-sm btn-danger" type="button">Wipe CSV</button>
+                </div>
+                <div id="csv-summary" class="hint" style="margin-top:6px;"></div>
+                <div id="csv-list" class="csv-list"></div>
+                <div class="actions">
+                  <button id="btn-csv-import" class="btn btn-primary" type="button" disabled>🔐 Import Selected (0) to Bitwarden</button>
+                </div>
+              </div>
+              <div id="csv-msg" class="msg"></div>
+            </details>
           </div>
         </div>
       </div>
@@ -708,6 +776,110 @@ VAULT_UI_HTML = """<!doctype html>
         otpMsg.textContent = text;
       }
 
+      const openTabChips = document.getElementById("open-tab-chips");
+      const domainsPortHint = document.getElementById("domains-port-hint");
+      const csvFile = document.getElementById("csv-file");
+      const csvPanel = document.getElementById("csv-panel");
+      const csvSearch = document.getElementById("csv-search");
+      const csvSummary = document.getElementById("csv-summary");
+      const csvList = document.getElementById("csv-list");
+      const csvMsg = document.getElementById("csv-msg");
+      const btnCsvImport = document.getElementById("btn-csv-import");
+      let bwsConfigured = false;
+      let csvRows = [];
+
+      const IPV4_RE = /^(?:\\d{1,3}\\.){3}\\d{1,3}$/;
+
+      function isBareIpv4(tok) {
+        if (!IPV4_RE.test(tok)) return false;
+        return tok.split(".").every((o) => Number(o) >= 0 && Number(o) <= 255);
+      }
+
+      function originToDomainEntry(rawUrl) {
+        try {
+          const u = new URL(String(rawUrl || "").trim());
+          if (u.protocol !== "http:" && u.protocol !== "https:") return "";
+          const host = (u.hostname || "").toLowerCase().replace(/\\.+$/, "");
+          if (!host) return "";
+          const port = u.port || "";
+          const isDefault = !port || (u.protocol === "https:" && port === "443") || (u.protocol === "http:" && port === "80");
+          return isDefault ? host : (host + ":" + port);
+        } catch (_e) {
+          return "";
+        }
+      }
+
+      function applyDomainChip(inputEl, entry) {
+        if (!entry) return;
+        const cur = inputEl.value.split(/[,\\s;]+/).map((s) => s.trim()).filter(Boolean);
+        const entryLow = entry.toLowerCase();
+        if (cur.some((c) => c.toLowerCase() === entryLow)) return;
+        const hostOnly = entryLow.includes(":") ? entryLow.split(":")[0] : "";
+        let replaced = false;
+        const next = cur.map((c) => {
+          if (hostOnly && c.toLowerCase() === hostOnly) {
+            replaced = true;
+            return entry;
+          }
+          return c;
+        });
+        if (!replaced) next.push(entry);
+        inputEl.value = next.join(", ");
+        inputEl.dispatchEvent(new Event("input"));
+      }
+
+      function updateBareIpHint() {
+        const toks = fDomains.value.split(/[,\\s;]+/).map((s) => s.trim().toLowerCase()).filter(Boolean);
+        const bareIps = toks.filter((t) => isBareIpv4(t));
+        if (bareIps.length === 0) {
+          domainsPortHint.className = "msg warn";
+          domainsPortHint.style.display = "none";
+          domainsPortHint.textContent = "";
+          return;
+        }
+        const matchingTab = latestCdpTabs
+          .map((t) => originToDomainEntry(t.origin))
+          .find((e) => e.includes(":") && bareIps.includes(e.split(":")[0]));
+        domainsPortHint.className = "msg warn";
+        domainsPortHint.style.display = "block";
+        domainsPortHint.textContent = matchingTab
+          ? ("Local IP without :port detected — click '" + matchingTab + "' above to isolate this login to that exact port.")
+          : ("Local IP without :port detected (" + bareIps[0] + ") — add :port (e.g. " + bareIps[0] + ":9696) to isolate it from other services on the same host.");
+      }
+      fDomains.addEventListener("input", updateBareIpHint);
+
+      function renderOpenTabChips() {
+        const seen = new Set();
+        const entries = [];
+        latestCdpTabs.forEach((t) => {
+          const dom = originToDomainEntry(t.origin);
+          if (dom && !seen.has(dom)) {
+            seen.add(dom);
+            entries.push({ dom, title: String(t.title || "") });
+          }
+        });
+        openTabChips.innerHTML = "";
+        if (entries.length === 0) {
+          openTabChips.style.display = "none";
+          return;
+        }
+        openTabChips.style.display = "flex";
+        const lbl = document.createElement("span");
+        lbl.className = "chip-label";
+        lbl.textContent = "Open Chromium tabs:";
+        openTabChips.appendChild(lbl);
+        entries.forEach((e) => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "chip";
+          const shortTitle = e.title && !e.title.includes(e.dom) ? (" · " + e.title.slice(0, 22)) : "";
+          btn.textContent = "+ " + e.dom + shortTitle;
+          btn.title = "Pin " + e.dom;
+          btn.onclick = () => applyDomainChip(fDomains, e.dom);
+          openTabChips.appendChild(btn);
+        });
+      }
+
       function clearForm() {
         fReqId.value = "";
         fLabel.value = "";
@@ -721,6 +893,7 @@ VAULT_UI_HTML = """<!doctype html>
         document.getElementById("btn-toggle-pw").textContent = "Show";
         keyEditedManually = false;
         formTitle.textContent = "Save Login to Bitwarden";
+        updateBareIpHint();
       }
       document.getElementById("btn-clear").addEventListener("click", () => {
         clearForm();
@@ -741,18 +914,49 @@ VAULT_UI_HTML = """<!doctype html>
         otpMsg.className = "msg";
       });
 
+      function tabMatchesDomainEntry(originUrl, domEntry) {
+        try {
+          const u = new URL(String(originUrl || ""));
+          if (u.protocol !== "http:" && u.protocol !== "https:") return 0;
+          const host = (u.hostname || "").toLowerCase().replace(/\\.+$/, "");
+          const port = u.port || (u.protocol === "https:" ? "443" : "80");
+          const raw = String(domEntry || "").trim().toLowerCase().replace(/\\.+$/, "");
+          if (!raw || raw.includes("*")) return 0;
+          let dHost = raw;
+          let dPort = "";
+          if (raw.includes(":")) {
+            const idx = raw.lastIndexOf(":");
+            dHost = raw.slice(0, idx).replace(/\\.+$/, "");
+            dPort = raw.slice(idx + 1);
+          }
+          if (dPort && port !== dPort) return 0;
+          const exactHost = host === dHost;
+          const isIpOrLocal = isBareIpv4(dHost) || dHost === "localhost";
+          const subMatch = !isIpOrLocal && host.endsWith("." + dHost);
+          if (!exactHost && !subMatch) return 0;
+          // Rank exact host:port matches highest
+          if (exactHost && dPort) return 3;
+          if (exactHost) return 2;
+          return 1;
+        } catch (_e) {
+          return 0;
+        }
+      }
+
       function selectMatchingTabForDomains(domains) {
         if (!Array.isArray(domains) || domains.length === 0) return;
+        let bestId = "";
+        let bestScore = 0;
         for (const t of latestCdpTabs) {
-          const orig = String(t.origin || "").toLowerCase();
           for (const d of domains) {
-            const dl = String(d || "").toLowerCase();
-            if (dl && orig.includes(dl)) {
-              otpTab.value = t.id;
-              return;
+            const score = tabMatchesDomainEntry(t.origin, d);
+            if (score > bestScore) {
+              bestScore = score;
+              bestId = t.id;
             }
           }
         }
+        if (bestId) otpTab.value = bestId;
       }
 
       function loadPendingIntoForm(req) {
@@ -771,7 +975,13 @@ VAULT_UI_HTML = """<!doctype html>
         fKey.value = req.key || (req.label ? slugify(req.label) : "");
         keyEditedManually = Boolean(fKey.value);
         fDomains.value = (req.domains || []).join(", ");
+        // Clear credential inputs so browser never carries over an unrelated autofill
+        fUser.value = "";
+        fPass.value = "";
+        fTotp.value = "";
+        fPin.value = "";
         formTitle.textContent = "Fulfill Request: " + (req.label || req.key || "New Login");
+        updateBareIpHint();
         fUser.focus();
       }
 
@@ -784,6 +994,7 @@ VAULT_UI_HTML = """<!doctype html>
           const r = await fetch("./api/vault/status", { cache: "no-store", credentials: "same-origin" });
           const data = await r.json();
           const bwsOk = Boolean(data.configured);
+          bwsConfigured = bwsOk;
           const cdpOk = Boolean(data.cdp_configured);
           const bwsDiag = document.getElementById("bws-diag");
           if (data.projects_error) {
@@ -811,9 +1022,12 @@ VAULT_UI_HTML = """<!doctype html>
           document.getElementById("dot-cdp").className = "dot " + (cdpOk ? "ok" : "warn");
           document.getElementById("txt-cdp").textContent = cdpOk ? "Chromium CDP Ready" : "Chromium CDP Not Configured";
           btnSave.disabled = !bwsOk;
+          updateCsvImportButton();
 
-          // Populate Chromium CDP tabs for one-time blind OTP/PIN injection
+          // Populate Chromium CDP tabs for one-time blind OTP/PIN injection + host:port chips
           latestCdpTabs = Array.isArray(data.cdp_tabs) ? data.cdp_tabs : [];
+          renderOpenTabChips();
+          updateBareIpHint();
           otpCard.style.display = cdpOk ? "block" : "none";
           const prevTab = otpTab.value;
           otpTab.innerHTML = "";
@@ -899,17 +1113,108 @@ VAULT_UI_HTML = """<!doctype html>
           } else {
             sList.innerHTML = "";
             secrets.forEach((it) => {
+              const wrapper = document.createElement("div");
+              wrapper.style.borderTop = sList.children.length ? "1px solid var(--border)" : "0";
+              wrapper.style.padding = "9px 0";
+
               const row = document.createElement("div");
               row.className = "secret-row";
+              row.style.borderTop = "0";
+              row.style.padding = "0";
+              const hasBareIp = Array.isArray(it.domains) && it.domains.some((d) => isBareIpv4(String(d || "").trim()));
               const info = document.createElement("div");
               info.innerHTML =
                 '<div class="secret-key">' + esc(it.key) +
                 (it.has_totp ? ' <span class="pill">2FA</span>' : '') +
-                (it.has_pin ? ' <span class="pill">PIN</span>' : '') + '</div>' +
+                (it.has_pin ? ' <span class="pill">PIN</span>' : '') +
+                (hasBareIp ? ' <span class="pill pill-warn" title="Local IP pinned without :port — click Domains to restrict to a specific port">no :port</span>' : '') +
+                '</div>' +
                 '<div class="secret-doms">' + esc(it.label) + (it.domains && it.domains.length ? " · " + esc(it.domains.join(", ")) : " · (no domains pinned)") + '</div>';
               const acts = document.createElement("div");
               acts.style.display = "flex";
               acts.style.gap = "6px";
+              acts.style.flexWrap = "wrap";
+
+              const domEditBox = document.createElement("div");
+              domEditBox.className = "dom-edit-box";
+              domEditBox.style.display = "none";
+
+              const domBtn = document.createElement("button");
+              domBtn.type = "button";
+              domBtn.className = "btn btn-sm";
+              domBtn.textContent = "Domains";
+              domBtn.title = "Update pinned domains / :port without re-entering password";
+              domBtn.onclick = () => {
+                const open = domEditBox.style.display === "block";
+                domEditBox.style.display = open ? "none" : "block";
+                if (!open) {
+                  domEditBox.innerHTML = "";
+                  const editRow = document.createElement("div");
+                  editRow.className = "dom-edit-row";
+                  const inp = document.createElement("input");
+                  inp.type = "text";
+                  inp.value = (it.domains || []).join(", ");
+                  inp.placeholder = "e.g. 192.168.1.50:9696";
+                  inp.autocomplete = "off";
+                  const saveDomBtn = document.createElement("button");
+                  saveDomBtn.type = "button";
+                  saveDomBtn.className = "btn btn-sm btn-primary";
+                  saveDomBtn.textContent = "Save Domains";
+                  const cancelDomBtn = document.createElement("button");
+                  cancelDomBtn.type = "button";
+                  cancelDomBtn.className = "btn btn-sm";
+                  cancelDomBtn.textContent = "Cancel";
+                  cancelDomBtn.onclick = () => { domEditBox.style.display = "none"; };
+                  saveDomBtn.onclick = async () => {
+                    saveDomBtn.disabled = true;
+                    try {
+                      const ur = await fetch("./api/vault/update-domains", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({ id: it.id, domains: inp.value.trim() }),
+                        credentials: "same-origin",
+                      });
+                      const uj = await ur.json();
+                      if (ur.ok && uj.ok) {
+                        domEditBox.style.display = "none";
+                        showMsg("ok", "Updated pinned domains for " + uj.key + " → " + (uj.domains || []).join(", ") + " (password untouched).");
+                        await refreshStatus(false);
+                      } else {
+                        showMsg("err", uj.error || "Failed updating domains.");
+                      }
+                    } catch (err) {
+                      showMsg("err", "Network error updating domains: " + err);
+                    } finally {
+                      saveDomBtn.disabled = false;
+                    }
+                  };
+                  editRow.appendChild(inp);
+                  editRow.appendChild(saveDomBtn);
+                  editRow.appendChild(cancelDomBtn);
+                  domEditBox.appendChild(editRow);
+
+                  // Offer quick-pick chips from open Chromium tabs
+                  const seenTabDoms = new Set();
+                  const chipWrap = document.createElement("div");
+                  chipWrap.className = "chip-row";
+                  latestCdpTabs.forEach((t) => {
+                    const dom = originToDomainEntry(t.origin);
+                    if (!dom || seenTabDoms.has(dom)) return;
+                    seenTabDoms.add(dom);
+                    const c = document.createElement("button");
+                    c.type = "button";
+                    c.className = "chip";
+                    c.textContent = "+ " + dom;
+                    c.onclick = () => applyDomainChip(inp, dom);
+                    chipWrap.appendChild(c);
+                  });
+                  if (chipWrap.children.length > 0) {
+                    domEditBox.appendChild(chipWrap);
+                  }
+                  inp.focus();
+                }
+              };
+
               const updBtn = document.createElement("button");
               updBtn.type = "button";
               updBtn.className = "btn btn-sm";
@@ -920,7 +1225,12 @@ VAULT_UI_HTML = """<!doctype html>
                 fKey.value = it.key || "";
                 keyEditedManually = true;
                 fDomains.value = (it.domains || []).join(", ");
+                fUser.value = "";
+                fPass.value = "";
+                fTotp.value = "";
+                fPin.value = "";
                 formTitle.textContent = "Update: " + it.key;
+                updateBareIpHint();
                 fUser.focus();
               };
               const delBtn = document.createElement("button");
@@ -939,11 +1249,14 @@ VAULT_UI_HTML = """<!doctype html>
                 if (!dj.ok) showMsg("err", dj.error || "Delete failed");
                 refreshStatus(false);
               };
+              acts.appendChild(domBtn);
               acts.appendChild(updBtn);
               acts.appendChild(delBtn);
               row.appendChild(info);
               row.appendChild(acts);
-              sList.appendChild(row);
+              wrapper.appendChild(row);
+              wrapper.appendChild(domEditBox);
+              sList.appendChild(wrapper);
             });
           }
 
@@ -965,6 +1278,303 @@ VAULT_UI_HTML = """<!doctype html>
           showMsg("err", "Unable to reach Vault API: " + err);
         }
       }
+
+      // ---- Selective Chrome Password CSV Import (100% client-side, zero persistence) ----
+      function showCsvMsg(kind, text) {
+        csvMsg.className = "msg " + kind;
+        csvMsg.textContent = text;
+      }
+
+      function wipeCsvMemory() {
+        csvRows.forEach((r) => { r.password = ""; r.username = ""; });
+        csvRows = [];
+        csvFile.value = "";
+        csvSearch.value = "";
+        csvList.innerHTML = "";
+        csvSummary.textContent = "";
+        csvPanel.style.display = "none";
+        updateCsvImportButton();
+      }
+      window.addEventListener("pagehide", wipeCsvMemory);
+
+      function parseCsvRfc4180(text) {
+        const clean = String(text || "").replace(/^\\uFEFF/, "");
+        const rows = [];
+        let row = [];
+        let field = "";
+        let inQuotes = false;
+        for (let i = 0; i < clean.length; i++) {
+          const ch = clean[i];
+          if (inQuotes) {
+            if (ch === '"') {
+              if (clean[i + 1] === '"') {
+                field += '"';
+                i++;
+              } else {
+                inQuotes = false;
+              }
+            } else {
+              field += ch;
+            }
+          } else {
+            if (ch === '"') {
+              inQuotes = true;
+            } else if (ch === ",") {
+              row.push(field);
+              field = "";
+            } else if (ch === "\\r") {
+              if (clean[i + 1] === "\\n") i++;
+              row.push(field);
+              rows.push(row);
+              row = [];
+              field = "";
+            } else if (ch === "\\n") {
+              row.push(field);
+              rows.push(row);
+              row = [];
+              field = "";
+            } else {
+              field += ch;
+            }
+          }
+        }
+        if (field.length > 0 || row.length > 0) {
+          row.push(field);
+          rows.push(row);
+        }
+        return rows;
+      }
+
+      function parseChromeCsvText(text) {
+        const table = parseCsvRfc4180(text);
+        if (table.length < 2) return { rows: [], skipped: 0, error: "CSV file has no credential rows." };
+        const hdr = table[0].map((h) => h.trim().toLowerCase());
+        const findCol = (names) => {
+          for (const n of names) {
+            const idx = hdr.indexOf(n);
+            if (idx !== -1) return idx;
+          }
+          return -1;
+        };
+        const iName = findCol(["name", "title", "service"]);
+        const iUrl = findCol(["url", "origin", "login_uri", "website"]);
+        const iUser = findCol(["username", "login_username", "email", "user"]);
+        const iPass = findCol(["password", "login_password"]);
+        if (iUrl === -1 || iUser === -1 || iPass === -1) {
+          return { rows: [], skipped: 0, error: "Unrecognized CSV header — expected Chrome columns: name, url, username, password." };
+        }
+        const usedKeys = new Set();
+        const out = [];
+        let skipped = 0;
+        const limit = Math.min(table.length, 2001);
+        for (let r = 1; r < limit; r++) {
+          const cols = table[r];
+          if (!cols || cols.length < 2) continue;
+          const urlRaw = String(cols[iUrl] || "").trim();
+          const username = String(cols[iUser] || "").trim();
+          const password = String(cols[iPass] || "");
+          const dom = originToDomainEntry(urlRaw);
+          if (!dom || !username || !password) {
+            skipped++;
+            continue;
+          }
+          const rawLabel = (iName !== -1 ? String(cols[iName] || "").trim() : "") || dom;
+          let baseKey = slugify(rawLabel !== dom ? rawLabel : dom.replace(/:/g, "-"));
+          if (baseKey === "login/") baseKey = slugify(dom.replace(/:/g, "-"));
+          let finalKey = baseKey;
+          if (usedKeys.has(finalKey)) {
+            const userSlug = username.split("@")[0].toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 16);
+            if (userSlug && !usedKeys.has(baseKey + "-" + userSlug)) {
+              finalKey = baseKey + "-" + userSlug;
+            } else {
+              let n = 2;
+              while (usedKeys.has(baseKey + "-" + n)) n++;
+              finalKey = baseKey + "-" + n;
+            }
+          }
+          usedKeys.add(finalKey);
+          out.push({
+            id: out.length,
+            selected: false,
+            label: rawLabel.slice(0, 120),
+            key: finalKey,
+            domains: dom,
+            username,
+            password,
+          });
+        }
+        return { rows: out, skipped, error: "" };
+      }
+
+      function updateCsvImportButton() {
+        const count = csvRows.filter((r) => r.selected).length;
+        btnCsvImport.textContent = "🔐 Import Selected (" + count + ") to Bitwarden";
+        btnCsvImport.disabled = !bwsConfigured || count === 0;
+      }
+
+      function getFilteredCsvRows() {
+        const q = (csvSearch.value || "").trim().toLowerCase();
+        if (!q) return csvRows;
+        return csvRows.filter((r) =>
+          r.label.toLowerCase().includes(q) ||
+          r.domains.toLowerCase().includes(q) ||
+          r.key.toLowerCase().includes(q) ||
+          r.username.toLowerCase().includes(q)
+        );
+      }
+
+      function renderCsvRows() {
+        const visible = getFilteredCsvRows();
+        csvList.innerHTML = "";
+        if (visible.length === 0) {
+          const empty = document.createElement("div");
+          empty.className = "hint";
+          empty.style.padding = "12px";
+          empty.textContent = "No matching entries.";
+          csvList.appendChild(empty);
+          updateCsvImportButton();
+          return;
+        }
+        visible.forEach((r) => {
+          const row = document.createElement("div");
+          row.className = "csv-row";
+          const cb = document.createElement("input");
+          cb.type = "checkbox";
+          cb.checked = r.selected;
+          cb.onchange = () => {
+            r.selected = cb.checked;
+            updateCsvImportButton();
+          };
+          const body = document.createElement("div");
+          const top = document.createElement("div");
+          top.innerHTML = "<strong>" + esc(r.label) + "</strong> · " + esc(r.username) + " · <code>••••••••</code>";
+          const fields = document.createElement("div");
+          fields.className = "csv-fields";
+          const keyInp = document.createElement("input");
+          keyInp.type = "text";
+          keyInp.value = r.key;
+          keyInp.placeholder = "login/slug";
+          keyInp.title = "Bitwarden Secret Key";
+          keyInp.oninput = () => { r.key = keyInp.value.trim(); };
+          const domInp = document.createElement("input");
+          domInp.type = "text";
+          domInp.value = r.domains;
+          domInp.placeholder = "domain or host:port";
+          domInp.title = "Pinned Allowed Domain(s)";
+          domInp.oninput = () => { r.domains = domInp.value.trim(); };
+          fields.appendChild(keyInp);
+          fields.appendChild(domInp);
+          body.appendChild(top);
+          body.appendChild(fields);
+          row.appendChild(cb);
+          row.appendChild(body);
+          csvList.appendChild(row);
+        });
+        updateCsvImportButton();
+      }
+
+      csvFile.addEventListener("change", async () => {
+        csvMsg.className = "msg";
+        const file = csvFile.files && csvFile.files[0];
+        if (!file) {
+          wipeCsvMemory();
+          return;
+        }
+        if (file.size > 2 * 1024 * 1024) {
+          wipeCsvMemory();
+          showCsvMsg("err", "CSV file exceeds 2 MiB safety limit.");
+          return;
+        }
+        try {
+          const text = await file.text();
+          const parsed = parseChromeCsvText(text);
+          if (parsed.error) {
+            wipeCsvMemory();
+            showCsvMsg("err", parsed.error);
+            return;
+          }
+          csvRows = parsed.rows;
+          if (csvRows.length === 0) {
+            wipeCsvMemory();
+            showCsvMsg("warn", "No HTTP/HTTPS website logins found in CSV.");
+            return;
+          }
+          csvPanel.style.display = "block";
+          csvSummary.textContent =
+            "Loaded " + csvRows.length + " website login(s) in browser memory" +
+            (parsed.skipped ? (" (" + parsed.skipped + " non-HTTP/incomplete row(s) skipped)") : "") +
+            ". Check only the ones you want to import.";
+          renderCsvRows();
+        } catch (err) {
+          wipeCsvMemory();
+          showCsvMsg("err", "Failed reading CSV file: " + err);
+        }
+      });
+
+      csvSearch.addEventListener("input", renderCsvRows);
+      document.getElementById("btn-csv-sel-vis").addEventListener("click", () => {
+        getFilteredCsvRows().forEach((r) => { r.selected = true; });
+        renderCsvRows();
+      });
+      document.getElementById("btn-csv-sel-none").addEventListener("click", () => {
+        csvRows.forEach((r) => { r.selected = false; });
+        renderCsvRows();
+      });
+      document.getElementById("btn-csv-wipe").addEventListener("click", () => {
+        wipeCsvMemory();
+        showCsvMsg("ok", "Cleared CSV entries from browser memory.");
+      });
+
+      btnCsvImport.addEventListener("click", async () => {
+        const chosen = csvRows.filter((r) => r.selected);
+        if (chosen.length === 0) return;
+        btnCsvImport.disabled = true;
+        let okCount = 0;
+        const failed = [];
+        try {
+          for (let i = 0; i < chosen.length; i++) {
+            const item = chosen[i];
+            showCsvMsg("ok", "Importing " + (i + 1) + "/" + chosen.length + " (" + item.key + ") straight to Bitwarden…");
+            const payload = {
+              request_id: "",
+              label: item.label,
+              key: item.key,
+              domains: item.domains,
+              username: item.username,
+              password: item.password,
+              totp_secret: "",
+              pin: "",
+              silent: true,
+            };
+            try {
+              const resp = await fetch("./api/vault/save", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(payload),
+                credentials: "same-origin",
+              });
+              payload.password = "";
+              const dj = await resp.json();
+              if (resp.ok && dj.ok) {
+                okCount++;
+              } else {
+                failed.push(item.key + ": " + (dj.error || "failed"));
+              }
+            } catch (err) {
+              payload.password = "";
+              failed.push(item.key + ": " + err);
+            }
+          }
+        } finally {
+          wipeCsvMemory();
+        }
+        await refreshStatus(false);
+        if (failed.length === 0) {
+          showCsvMsg("ok", "Imported " + okCount + " login(s) straight to Bitwarden and wiped CSV from memory. Remember to delete the exported .csv file from your device.");
+        } else {
+          showCsvMsg("warn", "Imported " + okCount + " login(s); " + failed.length + " failed (" + failed.slice(0, 3).join("; ") + "). CSV wiped from memory.");
+        }
+      });
 
       document.getElementById("btn-refresh").addEventListener("click", () => refreshStatus(false));
 
@@ -1467,6 +2077,7 @@ class VaultIngressServer:
                     totp_secret=str(payload.get("totp_secret") or ""),
                     pin=str(payload.get("pin") or ""),
                     request_id=str(payload.get("request_id") or ""),
+                    notify=not bool(payload.get("silent", False)),
                 )
                 await self._send_json(writer, 200, {"ok": True, **meta})
             except (ValueError, BwsError) as exc:
@@ -1476,6 +2087,26 @@ class VaultIngressServer:
             finally:
                 # Immediately scrub sensitive keys from parsed dict in RAM
                 payload.clear()
+            return
+
+        if path == "/api/vault/update-domains" and method == "POST":
+            try:
+                parsed = json.loads(body.decode("utf-8"))
+                if not isinstance(parsed, dict):
+                    raise ValueError("JSON object required.")
+                sid = str(parsed.get("id") or "")
+                doms = parsed.get("domains") or ""
+                lbl = parsed.get("label")
+                meta = await self.broker.update_domains_from_ui(
+                    secret_id=sid,
+                    domains=doms,
+                    label=str(lbl) if lbl is not None else None,
+                )
+                await self._send_json(writer, 200, {"ok": True, **meta})
+            except (ValueError, BwsError) as exc:
+                await self._send_json(writer, 400, {"ok": False, "error": str(exc)})
+            except Exception:
+                await self._send_json(writer, 500, {"ok": False, "error": "Failed updating pinned domains."})
             return
 
         if path == "/api/vault/inject-otp" and method == "POST":

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Telegram <-> Google Antigravity CLI (agy) Bridge (v2.3.0).
+Telegram <-> Google Antigravity CLI (agy) Bridge (v2.3.1).
 
 Zero third-party dependencies (Python 3.11+ stdlib only).
 Integrates:
@@ -6244,7 +6244,7 @@ class BridgeBot:
 
     async def run(self) -> None:
         log.info(
-            "Starting Antigravity Telegram Bridge v2.3.0 (allowed_users=%s, workdir=%s, mode=%s, streaming=%s, rich=%s, group_mode=%s, wake_words=%s, wake_max_typos=%d, voice_stt=%s, vault=%s, cdp=%s, agy_user=%s)",
+            "Starting Antigravity Telegram Bridge v2.3.1 (allowed_users=%s, workdir=%s, mode=%s, streaming=%s, rich=%s, group_mode=%s, wake_words=%s, wake_max_typos=%d, voice_stt=%s, vault=%s, cdp=%s, agy_user=%s)",
             sorted(self.allowed_users),
             self.workdir,
             self.agy_mode,
